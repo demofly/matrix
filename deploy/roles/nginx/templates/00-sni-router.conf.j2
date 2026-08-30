@@ -1,0 +1,66 @@
+# [AITS] 2026-08-30T11:03:55Z
+# {{ ansible_managed }}
+# Shared SNI router for port 443 (stream context)
+# Created by first-deployed project (force: no). DO NOT EDIT MANUALLY.
+#
+# Architecture: nginx stream reads TLS ClientHello SNI without termination
+# and routes the entire TCP connection to the matched upstream.
+# Each co-deployed project adds its own entries to sni-map.d/*.conf.
+
+# ============================================================================
+# SNI-based routing map
+# ============================================================================
+map $ssl_preread_server_name $sni_backend {
+    include /etc/nginx/stream.d/sni-map.d/*.conf;
+    default fallback_squid;
+}
+
+# ============================================================================
+# Fallback upstream: local Squid (or any default handler on 127.0.0.1:3128)
+# ============================================================================
+upstream fallback_squid {
+    server 127.0.0.1:3128;
+}
+
+# ============================================================================
+# SSL preread server (port 443, no TLS termination)
+# ============================================================================
+server {
+    listen 443;
+    listen [::]:443;
+
+    ssl_preread on;
+    proxy_pass $sni_backend;
+
+    # Pass real client IP to backends via PROXY protocol (HAProxy v1)
+    # Backends must accept proxy_protocol (nginx: listen ... proxy_protocol; squid: require-proxy-header)
+    proxy_protocol on;
+
+    # Ограничения числа соединений здесь НЕТ намеренно.
+    # Этот файл слушает порт 443 за все проекты узла, и предел, заданный тут,
+    # действовал бы на соединения соседей наравне со своими. Пределы Matrix
+    # заданы там, где им место: в его собственных блоках на его порту
+    # (matrix.conf, rate-limiting.conf). Общий предел — дело владельца узла.
+
+    # Тайминги: предел простоя берётся по САМОМУ ТРЕБОВАТЕЛЬНОМУ проекту узла,
+    # а не по нуждам Matrix. Соседняя цепочка Squid держит предел простоя в час,
+    # и маршрутизатор обязан рвать позже неё — иначе соединение обрывает он,
+    # и предел соседа перестаёт что-либо значить. 3900 с даёт запас в 300 с
+    # и совпадает с редакцией ведущего проекта.
+    #
+    # Файл этот Matrix разворачивает лишь когда маршрутизатора на узле нет вовсе;
+    # ведущий заменит его своей редакцией при своём прогоне. До тех пор действует
+    # эта, и ломать ею соседа нельзя.
+    proxy_connect_timeout 10s;
+    proxy_timeout 3900s;
+
+    # TCP keepalive: detect dead peers via kernel probes
+    proxy_socket_keepalive on;
+
+    # TCP optimization
+    # Буфер потокового прокси — по одному на направление на каждое соединение.
+    # 16k держали ради полного TLS-записи; при бюджете памяти узла это давало
+    # 32 КБ на соединение и десятки мегабайт на пике. 4k — минимально разумное:
+    # запись читается несколькими порциями, память на соединение падает вчетверо.
+    proxy_buffer_size 4k;
+}

@@ -1,0 +1,5 @@
+---
+- name: Reload nginx after certbot
+  ansible.builtin.systemd:
+    name: nginx
+    state: reloaded

@@ -1,0 +1,25 @@
+# {{ ansible_managed }}
+# LiveKit SFU configuration
+
+port: {{ livekit_api_port }}
+bind_addresses:
+  - "127.0.0.1"
+log_level: info
+
+rtc:
+  tcp_port: {{ livekit_rtc_tcp_port }}
+  port_range_start: {{ livekit_port_range_start }}
+  port_range_end: {{ livekit_port_range_end }}
+  use_external_ip: true
+
+room:
+  auto_create: false
+  empty_timeout: 300
+
+keys:
+  {{ livekit_api_key }}: {{ livekit_api_secret }}
+
+# Built-in TURN disabled — coturn handles TURN for Synapse legacy calls,
+# LiveKit uses direct ICE (UDP) + TCP fallback (port {{ livekit_rtc_tcp_port }})
+turn:
+  enabled: false

@@ -1,0 +1,302 @@
+---
+- name: Add Matrix.org GPG key
+  ansible.builtin.apt_key:
+    url: https://packages.matrix.org/debian/matrix-org-archive-keyring.gpg
+    keyring: /usr/share/keyrings/matrix-org-archive-keyring.gpg
+    state: present
+
+- name: Add Matrix.org apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/matrix-org-archive-keyring.gpg] https://packages.matrix.org/debian/ {{ ansible_distribution_release }} main"
+    filename: matrix-org
+    state: present
+
+# =============================================================================
+# Состояние пакета ДО установки
+# =============================================================================
+# Признак «первая установка» снимается до задачи установки, а не выводится из
+# synapse_installed.changed: в режиме обновления (пустой synapse_version, то
+# есть state=latest) changed истинно при КАЖДОЙ смене версии пакета, и задачи
+# первой установки — остановка службы и пересоздание conf.d — выполнялись
+# на каждом обновлении, стирая фрагменты конфигурации оператора.
+
+- name: Обновить кеш пакетов перед сверкой версий Synapse
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Снять установленную и доступную версии пакета Synapse
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail &&
+      LC_ALL=C apt-cache policy matrix-synapse-py3
+      | awk '/Installed:/ {i=$2} /Candidate:/ {c=$2}
+             END {printf "%s %s", (i==""?"(none)":i), (c==""?"(none)":c)}'
+    executable: /bin/bash
+  register: synapse_pkg_policy
+  changed_when: false
+
+- name: Определить состояние пакета Synapse до установки
+  ansible.builtin.set_fact:
+    # "(none)" — пакет apt известен, но не установлен
+    synapse_version_installed: "{{ synapse_pkg_policy.stdout.split()[0] }}"
+    synapse_version_candidate: "{{ synapse_pkg_policy.stdout.split()[1] }}"
+
+- name: Определить признаки первой установки и предстоящей смены версии Synapse
+  ansible.builtin.set_fact:
+    # Пакет стоял до прогона — значит установка не первая, и умолчания apt
+    # в conf.d уже разбирались на одном из прошлых прогонов
+    synapse_preinstalled: "{{ synapse_version_installed != '(none)' }}"
+    # Целевая версия: закреплённая synapse_version либо кандидат репозитория
+    synapse_version_target: >-
+      {{ synapse_version if (synapse_version | default('') | length > 0)
+         else synapse_version_candidate }}
+
+- name: Определить, предстоит ли смена версии Synapse
+  ansible.builtin.set_fact:
+    synapse_upgrade_pending: >-
+      {{ (synapse_version_installed != '(none)')
+         and (synapse_version_target != synapse_version_installed) }}
+
+# Версия пакета печатается в отчёт прогона: смена версии сервера иначе
+# остаётся незаметной для оператора — apt меняет её молча
+- name: Сообщить план по версии Synapse
+  ansible.builtin.debug:
+    msg: >-
+      Synapse: установлено {{ synapse_version_installed }},
+      целевая версия {{ synapse_version_target }}
+      ({{ 'закреплена переменной synapse_version'
+          if (synapse_version | default('') | length > 0)
+          else 'кандидат репозитория matrix.org' }}).
+      {{ 'Предстоит смена версии.' if synapse_upgrade_pending | bool
+         else ('Первая установка.' if not (synapse_preinstalled | bool)
+               else 'Версия не меняется.') }}
+
+# =============================================================================
+# Дамп базы перед сменой версии
+# =============================================================================
+# Обновление Synapse выполняет необратимые миграции схемы: после него возврат
+# на прежнюю версию пакета невозможен в принципе, и единственный путь отката —
+# восстановление базы из дампа, снятого ДО обновления.
+
+- name: Проверить наличие pg_dump перед сменой версии Synapse
+  ansible.builtin.stat:
+    path: /usr/bin/pg_dump
+  register: synapse_pg_dump_bin
+  when:
+    - synapse_upgrade_pending | bool
+    - synapse_pre_upgrade_dump | bool
+
+- name: Отказать в смене версии Synapse без возможности снять дамп
+  ansible.builtin.fail:
+    msg: >-
+      Предстоит смена версии Synapse ({{ synapse_version_installed }} →
+      {{ synapse_version_target }}), но pg_dump на узле не найден: снять дамп
+      базы перед обновлением нечем. Миграции схемы необратимы, поэтому
+      обновление без дампа лишает узел возможности отката.
+      Установите postgresql-client, либо закрепите версию (synapse_version),
+      либо отключите требование (synapse_pre_upgrade_dump: false), приняв
+      невозможность возврата на прежнюю версию.
+  when:
+    - synapse_upgrade_pending | bool
+    - synapse_pre_upgrade_dump | bool
+    - not (synapse_pg_dump_bin.stat.exists | default(false))
+
+- name: Создать каталог дампов Synapse
+  ansible.builtin.file:
+    path: "{{ synapse_backup_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  when:
+    - synapse_upgrade_pending | bool
+    - synapse_pre_upgrade_dump | bool
+
+# Дамп снимается от имени postgres через runuser: подключение идёт по
+# локальному сокету с проверкой по имени системного пользователя (peer)
+- name: Снять дамп базы Synapse перед сменой версии
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- pg_dump --format=custom
+      --file={{ synapse_backup_dir }}/synapse-{{ synapse_version_installed }}-{{ ansible_date_time.iso8601_basic_short }}.dump
+      {{ postgres_synapse_db }}
+  changed_when: true
+  when:
+    - synapse_upgrade_pending | bool
+    - synapse_pre_upgrade_dump | bool
+
+# =============================================================================
+# Установка пакета
+# =============================================================================
+# libjemalloc2 — распределитель памяти, возвращающий освобождённые страницы ОС.
+# Штатный распределитель Python удерживает их за процессом, отчего потребление
+# растёт монотонно и упирается в предел cgroup. Он же обязателен для
+# cache_autotuning в homeserver.yaml.
+- name: Install Matrix Synapse and jemalloc allocator
+  ansible.builtin.apt:
+    # Пустая synapse_version = режим обновления до последней версии из репозитория
+    # matrix.org. Без этого однажды установленный Synapse остаётся на версии
+    # первого развёртывания: state=present не обновляет уже установленный пакет.
+    name: "{{ ['matrix-synapse-py3=' + synapse_version if synapse_version | default('') else 'matrix-synapse-py3', 'libjemalloc2'] }}"
+    state: "{{ 'present' if synapse_version | default('') else 'latest' }}"
+    update_cache: true
+    # Тот же срок годности кеша, что и у задачи сверки версий выше: иначе кеш
+    # обновляется повторно и ставится версия, отличная от объявленной в отчёте
+    # и от той, под которую снят дамп
+    cache_valid_time: 3600
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: synapse_installed
+
+# Первая установка: postinst пакета поднимает службу с умолчаниями, то есть
+# с неработающей для нас конфигурацией. Останавливаем её до развёртывания своей.
+# Условие — именно первая установка: при обновлении пакета останавливать службу
+# незачем, postinst перезапускает её сам, а лишняя остановка удлиняет перерыв
+# в обслуживании на всю оставшуюся часть прогона.
+- name: Stop Synapse after fresh install (config not ready yet)
+  ansible.builtin.systemd:
+    name: matrix-synapse
+    state: stopped
+  failed_when: false
+  when:
+    - synapse_installed.changed
+    - not (synapse_preinstalled | bool)
+
+# Первая установка: каталог conf.d удаляется целиком — всё его содержимое
+# создано пакетом, оператор своего туда положить ещё не успел.
+- name: Remove apt default conf.d directory (conflicts with homeserver.yaml)
+  ansible.builtin.file:
+    path: /etc/matrix-synapse/conf.d
+    state: absent
+  when:
+    - synapse_installed.changed
+    - not (synapse_preinstalled | bool)
+
+# Каталог обеспечивается в каждом прогоне, а не только при первой установке:
+# его наличие и права — состояние, не зависящее от того, менялся ли пакет
+- name: Ensure conf.d directory exists
+  ansible.builtin.file:
+    path: /etc/matrix-synapse/conf.d
+    state: directory
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0750"
+
+# Пакет создаёт в conf.d свои фрагменты из ответов debconf (server_name.yaml,
+# report_stats.yaml). Они читаются юнитом ПОСЛЕ homeserver.yaml и перекрывают
+# наши значения, поэтому удаляются в каждом прогоне — обновление пакета может
+# создать их заново. Удаление поимённое (synapse_apt_conf_snippets): прежнее
+# удаление каталога целиком уносило вместе с ними и фрагменты оператора.
+- name: Remove apt-generated conf.d snippets (conflict with homeserver.yaml)
+  ansible.builtin.file:
+    path: "/etc/matrix-synapse/conf.d/{{ item }}"
+    state: absent
+  loop: "{{ synapse_apt_conf_snippets }}"
+  notify: Restart Synapse
+
+# Directories must exist before deploying configs and starting the service
+- name: Ensure Synapse config directory permissions
+  ansible.builtin.file:
+    path: /etc/matrix-synapse
+    state: directory
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0750"
+
+- name: Create Synapse media store directory
+  ansible.builtin.file:
+    path: /var/lib/matrix-synapse/media
+    state: directory
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0750"
+
+- name: Create Synapse log directory
+  ansible.builtin.file:
+    path: /var/log/matrix-synapse
+    state: directory
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0750"
+
+# Deploy configurations
+- name: Deploy homeserver.yaml configuration
+  ansible.builtin.template:
+    src: homeserver.yaml.j2
+    dest: /etc/matrix-synapse/homeserver.yaml
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0640"
+  notify: Restart Synapse
+
+- name: Deploy Synapse log configuration
+  ansible.builtin.copy:
+    dest: /etc/matrix-synapse/log.yaml
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0640"
+    content: |
+      version: 1
+      formatters:
+        precise:
+          format: '%(asctime)s - %(name)s - %(lineno)d - %(levelname)s - %(request)s - %(message)s'
+      handlers:
+        console:
+          class: logging.StreamHandler
+          formatter: precise
+        file:
+          class: logging.handlers.TimedRotatingFileHandler
+          formatter: precise
+          filename: /var/log/matrix-synapse/homeserver.log
+          when: midnight
+          backupCount: 7
+          encoding: utf8
+      loggers:
+        synapse.storage.SQL:
+          level: WARNING
+      root:
+        level: WARNING
+        handlers: [file]
+      disable_existing_loggers: false
+  notify: Restart Synapse
+
+# systemd overrides
+- name: Create systemd override directory for Synapse
+  ansible.builtin.file:
+    path: /etc/systemd/system/matrix-synapse.service.d
+    state: directory
+    mode: "0755"
+
+- name: Deploy systemd override for Synapse
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/matrix-synapse.service.d/override.conf
+    mode: "0644"
+    content: |
+      [Service]
+      WorkingDirectory=/var/lib/matrix-synapse
+      # jemalloc возвращает освобождённую память ОС; PYTHONMALLOC=malloc нужен,
+      # чтобы jemalloc видел действительный объём и работала автоподстройка кешей
+      Environment=LD_PRELOAD=/usr/lib/{{ ansible_architecture }}-linux-gnu/libjemalloc.so.2
+      Environment=PYTHONMALLOC=malloc
+      # Два порога вместо одного: на MemoryHigh (80% предела) ядро включает
+      # вытеснение и торможение, а Synapse сбрасывает кеши по cache_autotuning;
+      # MemoryMax — аварийный предел, он же величина в бюджете памяти узла.
+      # Один лишь жёсткий предел превращал всплеск памяти — например при отдаче
+      # крупного файла — сразу в убийство процесса.
+      MemoryHigh={{ (synapse_memory_mb | int * 0.8) | int }}M
+      MemoryMax={{ synapse_memory_mb }}M
+      LimitNOFILE={{ synapse_nofile }}
+  notify:
+    - Reload systemd
+    - Restart Synapse
+
+- name: Reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Enable and start Synapse
+  ansible.builtin.systemd:
+    name: matrix-synapse
+    state: started
+    enabled: true

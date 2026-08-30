@@ -1,0 +1,172 @@
+---
+# Мажорная версия PostgreSQL берётся из состава операционной системы — решение
+# владельца: репозиторий разработчиков (PGDG) не подключается, поэтому в роли
+# нет ни ключа, ни apt_repository. Мажорная версия меняется только вместе
+# с выпуском ОС.
+#
+# Обычный прогон ставит пакет и версию не двигает (present): сведение
+# конфигурации не должно перезапускать СУБД. Переход на последний минорный
+# выпуск выполняется только в окне обновления (service_upgrades_enabled: true):
+# postinst пакета перезапускает кластер, и Synapse теряет соединения в
+# произвольный момент прогона — по плану это допустимо, походя нет.
+- name: Install PostgreSQL (OS-provided major version)
+  ansible.builtin.apt:
+    name:
+      - postgresql
+      - postgresql-contrib
+      - libpq-dev
+    state: "{{ 'latest' if service_upgrades_enabled | default(false) | bool else 'present' }}"
+    update_cache: true
+  register: postgresql_package
+
+- name: Ensure PostgreSQL is started and enabled
+  ansible.builtin.systemd:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: Create Ansible tmp directory for postgres user
+  ansible.builtin.file:
+    path: /var/lib/postgresql/.ansible/tmp
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Create Synapse database user
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    name: "{{ postgres_synapse_user }}"
+    password: "{{ postgres_synapse_password }}"
+    state: present
+  no_log: true
+
+- name: Create Synapse database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_db:
+    name: "{{ postgres_synapse_db }}"
+    owner: "{{ postgres_synapse_user }}"
+    encoding: UTF8
+    lc_collate: C
+    lc_ctype: C
+    template: template0
+    state: present
+
+- name: Grant all privileges on Synapse database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    db: "{{ postgres_synapse_db }}"
+    privs: ALL
+    type: database
+    role: "{{ postgres_synapse_user }}"
+
+# Memory tuning based on calculated budget
+#
+# Кластер выбирается по порту, к которому подключается Synapse (postgres_port),
+# а не первым в выводе pg_lsclusters. После смены мажорной версии на узле
+# сосуществуют два кластера — прежний на 5432 и новый на 5433, — и выбор
+# «первого по списку» уводил настройку памяти и предел systemd в кластер,
+# с которым Synapse не работает, причём молча.
+- name: Get PostgreSQL major version of the cluster serving Synapse
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail &&
+      pg_lsclusters -h
+      | awk '$3 == {{ postgres_port }} && $4 ~ /^online/ {print $1, $2; exit}'
+    executable: /bin/bash
+  register: pg_lsclusters_match
+  changed_when: false
+
+- name: Отказать при отсутствии работающего кластера на порту Synapse
+  ansible.builtin.fail:
+    msg: >-
+      На узле нет работающего кластера PostgreSQL, слушающего порт
+      {{ postgres_port }}, — тот, к которому подключается Synapse.
+      Настройка памяти и предел systemd применяются именно к нему, поэтому
+      развёртывание остановлено, а не выполнено над произвольным кластером.
+      Проверьте вывод pg_lsclusters: кластер мог остаться остановленным после
+      смены мажорной версии (перенос данных выполняется pg_upgradecluster)
+      либо слушать другой порт (тогда задайте postgres_port).
+  when: pg_lsclusters_match.stdout | trim | length == 0
+
+# Имя кластера берётся из того же вывода, а не подразумевается равным "main":
+# каталог конфигурации и юнит systemd именуются парой «версия-имя»
+- name: Запомнить версию и имя кластера, обслуживающего Synapse
+  ansible.builtin.set_fact:
+    pg_cluster_version: "{{ (pg_lsclusters_match.stdout | trim).split()[0] }}"
+    pg_cluster_name: "{{ (pg_lsclusters_match.stdout | trim).split()[1] }}"
+
+- name: Ensure PostgreSQL conf.d directory exists
+  ansible.builtin.file:
+    path: "/etc/postgresql/{{ pg_cluster_version }}/{{ pg_cluster_name }}/conf.d"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Deploy PostgreSQL memory tuning config
+  ansible.builtin.template:
+    src: tuning.conf.j2
+    dest: "/etc/postgresql/{{ pg_cluster_version }}/{{ pg_cluster_name }}/conf.d/tuning.conf"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  notify: Restart PostgreSQL
+
+- name: Create systemd override directory for PostgreSQL
+  ansible.builtin.file:
+    path: "/etc/systemd/system/postgresql@{{ pg_cluster_version }}-{{ pg_cluster_name }}.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Deploy systemd memory limit for PostgreSQL
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/postgresql@{{ pg_cluster_version }}-{{ pg_cluster_name }}.service.d/memory-limit.conf"
+    mode: "0644"
+    content: |
+      [Service]
+      MemoryMax={{ pg_memory_mb }}M
+      LimitNOFILE={{ pg_nofile }}
+  notify: Restart PostgreSQL
+
+- name: Reload systemd after PostgreSQL override
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# =============================================================================
+# Согласованный перезапуск после смены версии пакета в окне обновления
+# =============================================================================
+# Перезапуск задаётся явно, а не через handler: handler привязан к изменению
+# tuning.conf, а обновление пакета конфигурацию не меняет — перезапуск бы не
+# состоялся, и Synapse остался бы с пулом соединений к процессу, который
+# postinst уже перезапустил. Порядок обязателен: сначала СУБД, затем Synapse.
+
+- name: Проверить наличие юнита Synapse перед согласованным перезапуском
+  ansible.builtin.stat:
+    path: /lib/systemd/system/matrix-synapse.service
+  register: pg_synapse_unit
+  when:
+    - service_upgrades_enabled | default(false) | bool
+    - postgresql_package.changed
+
+- name: Перезапустить PostgreSQL после смены версии пакета
+  ansible.builtin.systemd:
+    name: postgresql
+    state: restarted
+  when:
+    - service_upgrades_enabled | default(false) | bool
+    - postgresql_package.changed
+
+# На первом развёртывании Synapse ещё не установлен (роль postgresql идёт
+# раньше), поэтому перезапуск выполняется только при существующем юните
+- name: Перезапустить Synapse вслед за PostgreSQL
+  ansible.builtin.systemd:
+    name: matrix-synapse
+    state: restarted
+  when:
+    - service_upgrades_enabled | default(false) | bool
+    - postgresql_package.changed
+    - pg_synapse_unit.stat.exists | default(false)

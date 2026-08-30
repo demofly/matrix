@@ -1,0 +1,66 @@
+@startuml ADR-000002-call-setup
+title Установление звонка Element X через MatrixRTC
+
+skinparam sequenceMessageAlign left
+
+actor "Пользователь" as U
+participant "Клиент Element X" as EX
+participant "Synapse\n(домашний сервер)" as HS
+participant "Служба авторизации\nMatrixRTC" as JWT
+participant "SFU LiveKit" as SFU
+
+U -> EX: Начать звонок в комнате
+activate EX
+
+EX -> HS: Запрос делегации и транспортов MatrixRTC
+activate HS
+HS --> EX: Адрес службы авторизации\n(тип транспорта — livekit)
+deactivate HS
+note right of EX
+  Источников два: статический документ
+  обнаружения и конечная точка сервера.
+  Без признака транспортов список пуст —
+  звонок не начинается
+end note
+
+EX -> HS: Запрос токена подтверждения личности
+activate HS
+HS --> EX: Токен пользователя
+deactivate HS
+
+EX -> JWT: Обмен токена на пропуск в SFU
+activate JWT
+JWT -> HS: Проверка токена и имени сервера
+activate HS
+HS --> JWT: Личность подтверждена
+deactivate HS
+JWT --> EX: Пропуск в SFU\n(право создания комнаты —\nтолько доверенным серверам)
+deactivate JWT
+
+EX -> SFU: Подключение к медиасессии
+activate SFU
+SFU --> EX: Медиапоток установлен
+deactivate SFU
+
+EX -> HS: Событие участия в звонке\n+ отложенное событие выхода
+activate HS
+HS --> EX: Принято
+deactivate HS
+
+loop пока звонок идёт
+  EX -> HS: Продление отложенного события выхода
+end
+
+alt Штатное завершение
+  EX -> HS: Событие выхода из звонка
+else Обрыв связи с клиентом
+  HS -> HS: Срок отложенного события истёк —\nсервер публикует выход сам
+  note right of HS
+    Без этого участник остаётся
+    в звонке «призраком»
+  end note
+end
+
+deactivate EX
+
+@enduml

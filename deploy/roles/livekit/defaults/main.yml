@@ -1,0 +1,42 @@
+---
+# Включение/отключение LiveKit (Element Call)
+livekit_enabled: false
+
+# Версия LiveKit server (github.com/livekit/livekit).
+# Смена номера ведёт к переустановке двоичного файла и перезапуску службы:
+# установленная версия хранится в файле-метке и сверяется при каждом прогоне.
+livekit_version: "1.13.6"
+
+# Версия lk-jwt-service (github.com/element-hq/lk-jwt-service).
+# Смена номера — так же, как у livekit_version.
+lk_jwt_service_version: "0.6.0"
+
+# Каталог меток установленных версий. Метки лежат отдельно от /usr/local/bin:
+# там место исполняемым файлам, а не служебному состоянию развёртывания.
+livekit_lib_dir: /usr/local/lib/livekit
+livekit_version_marker: /usr/local/lib/livekit/livekit-server.version
+lk_jwt_service_version_marker: /usr/local/lib/livekit/lk-jwt-service.version
+
+# Контрольные суммы загружаемых файлов (sha256, без префикса "sha256:").
+# Пусто — проверка не выполняется: суммы публикуются не для каждого выпуска,
+# и обязательность блокировала бы смену версии до их выяснения.
+livekit_sha256: ""
+lk_jwt_service_sha256: ""
+
+# UDP порты для WebRTC ICE media (не должны пересекаться с coturn relay)
+livekit_port_range_start: 55000
+livekit_port_range_end: 60000
+
+# TCP порт для WebRTC ICE fallback (напрямую в интернет)
+livekit_rtc_tcp_port: 7881
+
+# Локальный порт LiveKit API/WebSocket (за nginx)
+livekit_api_port: 7880
+
+# Локальный порт lk-jwt-service (за nginx)
+lk_jwt_service_port: 8090
+
+# API key и secret для связи lk-jwt-service ↔ LiveKit
+# ОБЯЗАТЕЛЬНО: замените на сгенерированные значения перед развертыванием
+livekit_api_key: ""
+livekit_api_secret: ""

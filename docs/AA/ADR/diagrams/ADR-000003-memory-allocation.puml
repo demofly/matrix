@@ -1,0 +1,53 @@
+@startuml ADR-000003-memory-allocation
+title Распределение памяти узла 1 ГБ между службами
+
+top to bottom direction
+
+skinparam componentStyle rectangle
+skinparam component {
+  BackgroundColor<<reserve>> #D3D3D3
+  BackgroundColor<<service>> #FFFFFF
+  BackgroundColor<<sum>> #FF8C00
+}
+
+package "Узел: RAM 1024 МБ" {
+
+  component "Резерв ядра — 256 МБ\nстраничный кеш, sshd, журнал,\nсистемные службы\n(службам не раздаётся)" <<reserve>> as RES
+
+  package "Выделяемо службам: 768 МБ" {
+    component "Synapse\nпредел 225 МБ\nмягкий порог 180 МБ" <<service>> as SYN
+    component "PostgreSQL\nпредел 163 МБ\nмягкий порог 130 МБ" <<service>> as PG
+    component "CrowdSec\nпредел 112 МБ" <<service>> as CS
+    component "LiveKit SFU\nпредел 92 МБ" <<service>> as LK
+    component "nginx\nпредел 40 МБ" <<service>> as NG
+    component "coturn\nпредел 40 МБ" <<service>> as CT
+    component "Служба авторизации\nMatrixRTC — 30 МБ" <<service>> as JWT
+    component "Firewall bouncer\nпредел 30 МБ" <<service>> as FB
+
+    component "Сумма пределов: 732 МБ\nЗапас: 36 МБ" <<sum>> as SUM
+  }
+}
+
+SYN -[#0000FF]-> SUM
+PG -[#0000FF]-> SUM
+CS -[#0000FF]-> SUM
+LK -[#008000]-> SUM
+JWT -[#008000]-> SUM
+NG -[#0000FF]-> SUM
+CT -[#008000]-> SUM
+FB -[#0000FF]-> SUM
+
+legend right
+  Цвет связи — обязательность службы
+  --
+  <color:#0000FF>синий</color>  — служба базового состава
+  <color:#008000>зелёный</color> — отключаемая: MatrixRTC (LiveKit + авторизация)
+             освобождает 122 МБ, CrowdSec с bouncer — 142 МБ
+  --
+  Предел вдвое выше ожидаемого потребления службы.
+  Мягкий порог (80% предела) включает вытеснение,
+  жёсткий предел — аварийный, он же входит в сумму.
+  Сумма больше выделяемого — развёртывание останавливается
+endlegend
+
+@enduml

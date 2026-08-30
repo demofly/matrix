@@ -1,0 +1,9 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart Synapse
+  ansible.builtin.systemd:
+    name: matrix-synapse
+    state: restarted

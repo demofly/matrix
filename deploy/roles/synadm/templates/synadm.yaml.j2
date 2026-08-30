@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# synadm config — complete setup: synadm matrix login
+homeserver: {{ matrix_server_name }}
+base_url: http://localhost:8008
+admin_path: /_synapse/admin
+matrix_path: /_matrix
+server_discovery: well-known
+ssl_verify: true
+timeout: 30
+token: {{ synadm_admin_token | default('') }}
+user: ''

@@ -1,0 +1,277 @@
+---
+- name: Create livekit system user
+  ansible.builtin.user:
+    name: livekit
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+
+- name: Determine system architecture for LiveKit download
+  ansible.builtin.set_fact:
+    livekit_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+
+# Каталог меток версий создаётся до сверки: метка — единственный признак того,
+# какая версия установлена. Прежние гейты по наличию файлов в /usr/local/bin
+# смену livekit_version и lk_jwt_service_version не замечали, и узел оставался
+# на версии первого развёртывания.
+- name: Создать каталог меток версий LiveKit
+  ansible.builtin.file:
+    path: "{{ livekit_lib_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# --- LiveKit server binary ---
+
+- name: Прочитать метку установленной версии livekit-server
+  ansible.builtin.slurp:
+    src: "{{ livekit_version_marker }}"
+  register: livekit_marker
+  # Отсутствие метки — штатное состояние первой установки, а не отказ
+  failed_when: false
+
+- name: Проверить наличие двоичного файла livekit-server
+  ansible.builtin.stat:
+    path: /usr/local/bin/livekit-server
+  register: livekit_binary
+
+# Установка нужна при расхождении метки с заданной версией либо при отсутствии
+# самого двоичного файла (метка осталась от прогона, чей результат утрачен)
+- name: Определить необходимость установки livekit-server
+  ansible.builtin.set_fact:
+    livekit_needs_install: >-
+      {{ (livekit_marker.content | default('') | b64decode | trim) != livekit_version
+         or not livekit_binary.stat.exists }}
+
+- name: Установить livekit-server заданной версии
+  when: livekit_needs_install | bool
+  block:
+    - name: Download LiveKit server archive
+      ansible.builtin.get_url:
+        url: "https://github.com/livekit/livekit/releases/download/v{{ livekit_version }}/livekit_{{ livekit_version }}_linux_{{ livekit_arch }}.tar.gz"
+        dest: "/tmp/livekit-{{ livekit_version }}.tar.gz"
+        mode: "0644"
+        # Проверка целостности — только при заданной сумме (см. livekit_sha256)
+        checksum: "{{ ('sha256:' + livekit_sha256) if livekit_sha256 | length > 0 else omit }}"
+
+    # Каталог распаковки очищается перед созданием: в нём мог остаться
+    # двоичный файл прошлой версии от прерванного прогона
+      # Загрузка идёт через прокси-службу узла, если она задана: прямое обращение
+      # к хранилищу объектов выпусков с узлов внутри страны не устанавливается,
+      # тогда как через зарубежный уровень тот же адрес отдаёт архив.
+      # Пустое значение переменной оставляет прямую загрузку.
+      environment:
+        http_proxy: "{{ download_proxy | default('') }}"
+        https_proxy: "{{ download_proxy | default('') }}"
+    - name: Remove stale LiveKit extraction directory
+      ansible.builtin.file:
+        path: /tmp/livekit-extract
+        state: absent
+
+    - name: Create temp directory for LiveKit extraction
+      ansible.builtin.file:
+        path: /tmp/livekit-extract
+        state: directory
+        mode: "0755"
+
+    - name: Extract LiveKit archive
+      ansible.builtin.unarchive:
+        src: "/tmp/livekit-{{ livekit_version }}.tar.gz"
+        dest: /tmp/livekit-extract
+        remote_src: true
+
+    # Перезапуск подвешен именно на замену двоичного файла: работающий процесс
+    # держит открытым прежний файл и новую версию сам не подхватывает. Прежде
+    # перезапуск вызывался только изменением конфигурации и юнита, поэтому
+    # обновлённый двоичный файл в работу не вступал.
+    - name: Copy livekit-server binary
+      ansible.builtin.copy:
+        src: /tmp/livekit-extract/livekit-server
+        dest: /usr/local/bin/livekit-server
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+      notify: Restart livekit
+
+    # Метка пишется после успешной установки: сорванная загрузка или распаковка
+    # оставляет прежнее значение, и следующий прогон повторит попытку
+    - name: Записать метку установленной версии livekit-server
+      ansible.builtin.copy:
+        content: "{{ livekit_version }}\n"
+        dest: "{{ livekit_version_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Clean up LiveKit temp files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/livekit-extract
+        - "/tmp/livekit-{{ livekit_version }}.tar.gz"
+
+# --- lk-jwt-service binary ---
+
+- name: Прочитать метку установленной версии lk-jwt-service
+  ansible.builtin.slurp:
+    src: "{{ lk_jwt_service_version_marker }}"
+  register: lk_jwt_marker
+  failed_when: false
+
+- name: Проверить наличие двоичного файла lk-jwt-service
+  ansible.builtin.stat:
+    path: /usr/local/bin/lk-jwt-service
+  register: lk_jwt_binary
+
+- name: Определить необходимость установки lk-jwt-service
+  ansible.builtin.set_fact:
+    lk_jwt_needs_install: >-
+      {{ (lk_jwt_marker.content | default('') | b64decode | trim) != lk_jwt_service_version
+         or not lk_jwt_binary.stat.exists }}
+
+- name: Установить lk-jwt-service заданной версии
+  when: lk_jwt_needs_install | bool
+  block:
+    # Загрузка идёт во временный файл, а не сразу в /usr/local/bin: у get_url
+    # умолчание force=no, поэтому запись поверх существующего файла не
+    # выполнялась вовсе — двоичный файл первой установки оставался навсегда,
+    # и снятие гейта по его наличию само по себе ничего бы не изменило.
+    - name: Download lk-jwt-service binary
+      ansible.builtin.get_url:
+        url: "https://github.com/element-hq/lk-jwt-service/releases/download/v{{ lk_jwt_service_version }}/lk-jwt-service_linux_{{ livekit_arch }}"
+        dest: "/tmp/lk-jwt-service-{{ lk_jwt_service_version }}"
+        mode: "0644"
+        force: true
+        # Проверка целостности — только при заданной сумме (см. lk_jwt_service_sha256)
+        checksum: "{{ ('sha256:' + lk_jwt_service_sha256) if lk_jwt_service_sha256 | length > 0 else omit }}"
+
+    # Перезапуск — по той же причине, что у livekit-server
+      # Загрузка идёт через прокси-службу узла, если она задана: прямое обращение
+      # к хранилищу объектов выпусков с узлов внутри страны не устанавливается,
+      # тогда как через зарубежный уровень тот же адрес отдаёт архив.
+      # Пустое значение переменной оставляет прямую загрузку.
+      environment:
+        http_proxy: "{{ download_proxy | default('') }}"
+        https_proxy: "{{ download_proxy | default('') }}"
+    - name: Install lk-jwt-service binary
+      ansible.builtin.copy:
+        src: "/tmp/lk-jwt-service-{{ lk_jwt_service_version }}"
+        dest: /usr/local/bin/lk-jwt-service
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+      notify: Restart lk-jwt-service
+
+    - name: Записать метку установленной версии lk-jwt-service
+      ansible.builtin.copy:
+        content: "{{ lk_jwt_service_version }}\n"
+        dest: "{{ lk_jwt_service_version_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Clean up lk-jwt-service temp file
+      ansible.builtin.file:
+        path: "/tmp/lk-jwt-service-{{ lk_jwt_service_version }}"
+        state: absent
+
+# --- Configuration ---
+
+- name: Create LiveKit config directory
+  ansible.builtin.file:
+    path: /etc/livekit
+    state: directory
+    owner: livekit
+    group: livekit
+    mode: "0750"
+
+- name: Deploy LiveKit server configuration
+  ansible.builtin.template:
+    src: livekit.yaml.j2
+    dest: /etc/livekit/livekit.yaml
+    owner: livekit
+    group: livekit
+    mode: "0640"
+  notify: Restart livekit
+
+- name: Deploy lk-jwt-service environment file
+  ansible.builtin.template:
+    src: lk-jwt-service.env.j2
+    dest: /etc/livekit/lk-jwt-service.env
+    owner: livekit
+    group: livekit
+    mode: "0640"
+  notify: Restart lk-jwt-service
+
+# --- systemd units ---
+
+- name: Deploy LiveKit systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/livekit.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=LiveKit SFU Server
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=livekit
+      Group=livekit
+      ExecStart=/usr/local/bin/livekit-server --config /etc/livekit/livekit.yaml
+      Restart=on-failure
+      RestartSec=5
+      MemoryMax={{ livekit_memory_mb }}M
+      LimitNOFILE={{ livekit_nofile }}
+
+      [Install]
+      WantedBy=multi-user.target
+  notify:
+    - Reload systemd for livekit
+    - Restart livekit
+
+- name: Deploy lk-jwt-service systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/lk-jwt-service.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=LiveKit JWT Service (Matrix-LiveKit bridge)
+      After=network.target livekit.service
+
+      [Service]
+      Type=simple
+      User=livekit
+      Group=livekit
+      EnvironmentFile=/etc/livekit/lk-jwt-service.env
+      ExecStart=/usr/local/bin/lk-jwt-service
+      Restart=on-failure
+      RestartSec=5
+      MemoryMax={{ lk_jwt_memory_mb }}M
+      LimitNOFILE=4096
+
+      [Install]
+      WantedBy=multi-user.target
+  notify:
+    - Reload systemd for livekit
+    - Restart lk-jwt-service
+
+- name: Reload systemd after livekit units deploy
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Enable and start LiveKit server
+  ansible.builtin.systemd:
+    name: livekit
+    state: started
+    enabled: true
+
+- name: Enable and start lk-jwt-service
+  ansible.builtin.systemd:
+    name: lk-jwt-service
+    state: started
+    enabled: true

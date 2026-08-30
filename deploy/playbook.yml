@@ -1,0 +1,762 @@
+---
+# [AITS] 2026-08-30T21:13:25Z
+# Matrix Synapse deployment playbook
+# Target: Ubuntu 24.04+ / Debian 12+, single server
+# Components: Synapse, PostgreSQL, nginx, coturn, Let's Encrypt, Element Web
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.yml playbook.yml
+#
+# Pre-flight:
+#   1. Edit group_vars/all.yml with your domains and secrets
+#   2. Edit inventory/hosts.yml with your server IP
+#   3. Ensure DNS A-records point to the server for all domains
+
+- name: Deploy Matrix Synapse server
+  hosts: all
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Validate that required variables are set
+      ansible.builtin.assert:
+        that:
+          - matrix_server_name != 'example.com'
+          - matrix_hostname != 'matrix.example.com'
+          - element_hostname != 'element.example.com'
+          - turn_hostname != 'turn.example.com'
+          - certbot_email != 'admin@example.com'
+          - postgres_synapse_password != 'CHANGE_ME_GENERATE_STRONG_PASSWORD'
+          - synapse_registration_shared_secret != 'CHANGE_ME_GENERATE_STRONG_SECRET'
+          - synapse_macaroon_secret_key != 'CHANGE_ME_GENERATE_STRONG_SECRET'
+          - synapse_form_secret != 'CHANGE_ME_GENERATE_STRONG_SECRET'
+          - coturn_auth_secret != 'CHANGE_ME_GENERATE_STRONG_SECRET'
+        fail_msg: >
+          Required variables are not configured.
+          Please edit group_vars/all.yml and replace all placeholder values.
+
+    - name: Verify supported OS (Ubuntu 24.04+ or Debian 12+)
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == 'Debian'
+          - >-
+            (ansible_distribution == 'Ubuntu' and
+             ansible_distribution_version is version('24.04', '>='))
+            or
+            (ansible_distribution == 'Debian' and
+             ansible_distribution_major_version is version('12', '>='))
+        fail_msg: >
+          This playbook requires Ubuntu 24.04+ or Debian 12+.
+          Detected: {{ ansible_distribution }} {{ ansible_distribution_version }}
+
+    # ===========================================================================
+    # Detect external CrowdSec (co-deployment compatibility)
+    # ===========================================================================
+
+    - name: Check if CrowdSec is already running (external install)
+      ansible.builtin.systemd:
+        name: crowdsec
+      register: _crowdsec_check
+      failed_when: false
+      changed_when: false
+      when: not (crowdsec_external | default(false) | bool)
+
+    - name: Auto-detect external CrowdSec
+      ansible.builtin.set_fact:
+        crowdsec_external: true
+      when:
+        - not (crowdsec_external | default(false) | bool)
+        - _crowdsec_check.status.ActiveState | default('') == 'active'
+
+    # ===========================================================================
+    # Посторонний контейнерный движок
+    # ===========================================================================
+    # Развёртывание бездокерное: службы ставятся распаковкой выпусков и системными
+    # пакетами, контейнеры не используются нигде. Движок, оставшийся на узле от
+    # прежних решений, продолжает занимать память и не попадает ни в чей бюджет —
+    # его пределы никто не задаёт, а потребление считается «системным».
+    - name: Проверить наличие контейнерного движка
+      ansible.builtin.command: systemctl is-active docker
+      register: _docker_active
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Сосчитать контейнеры и образы движка
+      ansible.builtin.shell: |
+        set -o pipefail
+        printf '%s %s' "$(docker ps -aq 2>/dev/null | wc -l)" "$(docker images -q 2>/dev/null | wc -l)"
+      args:
+        executable: /bin/bash
+      register: _docker_usage
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _docker_active.stdout | default('') == 'active'
+
+    - name: Сообщить о неиспользуемом контейнерном движке
+      ansible.builtin.debug:
+        msg: >-
+          На узле работает контейнерный движок, которым это развёртывание не пользуется:
+          контейнеров {{ (_docker_usage.stdout | default('0 0')).split()[0] }},
+          образов {{ (_docker_usage.stdout | default('0 0')).split()[1] }}.
+          Он занимает память узла, не входя ни в один бюджет: пределов ему никто
+          не задаёт, а потребление выглядит системным. Снять можно признаком
+          remove_unused_container_engine, но только если движок не нужен другим
+          службам узла — проверьте это прежде, чем включать.
+      when:
+        - _docker_active.stdout | default('') == 'active'
+        - (_docker_usage.stdout | default('0 0')).split()[0] | int == 0
+        - (_docker_usage.stdout | default('0 0')).split()[1] | int == 0
+
+    # Снятие выполняется только по явному признаку и только при подтверждённой
+    # незанятости: удаление пакетов необратимо в рамках прогона, а причина установки
+    # движка может лежать вне этого проекта.
+    - name: Снять неиспользуемый контейнерный движок
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose
+          - containerd
+          - python3-docker
+          - python3-compose
+        state: absent
+        purge: true
+        autoremove: true
+      when:
+        - remove_unused_container_engine | default(false) | bool
+        - _docker_active.stdout | default('') == 'active'
+        - (_docker_usage.stdout | default('0 0')).split()[0] | int == 0
+        - (_docker_usage.stdout | default('0 0')).split()[1] | int == 0
+
+    # ===========================================================================
+    # Обнаружение соседнего проекта на узле (временный факт shared_host)
+    # ===========================================================================
+    # Признак устанавливается осмотром узла при каждом развёртывании, а не берётся
+    # из объявленной переменной: узел мог стать общим уже после прошлого прогона.
+    # Осматриваются три каталога модульного nginx — по одному на контекст, куда
+    # соседний проект кладёт свои файлы: записи карты имён SNI (map), потоковые
+    # блоки (stream), виртуальные хосты и зоны (http). Одного каталога мало:
+    # сосед без собственного имени в карте SNI (например, отдающий только HTTP)
+    # прежним осмотром не обнаруживался вовсе.
+    # Каждая проба различает «признака нет» (каталог прочитан, чужих файлов нет)
+    # и «осмотр не удался» (каталог недоступен): второе не читается как отсутствие
+    # соседа и печатается отдельной строкой сводки.
+    - name: Обнаружение соседнего проекта на узле
+      tags: [always]
+      block:
+        - name: Найти чужие записи карты имён SNI
+          ansible.builtin.find:
+            paths: /etc/nginx/stream.d/sni-map.d
+            patterns: "*.conf"
+            excludes: "matrix.conf"
+            file_type: file
+          register: _foreign_sni_map
+          failed_when: false
+          changed_when: false
+
+        # Собственные файлы Matrix исключены поимённо. 00-sni-router.conf не признак:
+        # это общий файл узла, и по имени владельца у него не определить.
+        - name: Найти чужие потоковые конфигурации
+          ansible.builtin.find:
+            paths: /etc/nginx/stream.d
+            patterns: "*.conf"
+            excludes:
+              - "00-sni-router.conf"
+              - "10-matrix-*.conf"
+              - "ssl-routing.conf"
+            file_type: file
+            recurse: false
+          register: _foreign_stream_confs
+          failed_when: false
+          changed_when: false
+
+        # Исключены собственный файл Matrix (rate-limiting.conf) и default.conf,
+        # который кладёт сам пакет nginx: файл дистрибутива признаком соседа
+        # не является, а ложное срабатывание здесь дорого — узел без соседа
+        # остался бы без настройки общих пределов.
+        - name: Найти чужие конфигурации уровня http
+          ansible.builtin.find:
+            paths: /etc/nginx/conf.d
+            patterns: "*.conf"
+            excludes:
+              - "rate-limiting.conf"
+              - "default.conf"
+            file_type: file
+            recurse: false
+          register: _foreign_http_confs
+          failed_when: false
+          changed_when: false
+
+        - name: Свести найденные признаки соседства
+          ansible.builtin.set_fact:
+            _shared_host_evidence: >-
+              {{ ((_foreign_sni_map.files | default([]))
+                  + (_foreign_stream_confs.files | default([]))
+                  + (_foreign_http_confs.files | default([])))
+                 | map(attribute='path') | list }}
+            _shared_host_unreadable: >-
+              {{ (_foreign_sni_map.skipped_paths | default({}))
+                 | combine(_foreign_stream_confs.skipped_paths | default({}),
+                           _foreign_http_confs.skipped_paths | default({})) }}
+
+        # Объявленное shared_host: true остаётся ручным перекрытием и осмотром
+        # не отменяется; осмотр может только поднять признак.
+        - name: Установить признак совместного размещения
+          ansible.builtin.set_fact:
+            shared_host: >-
+              {{ (shared_host | default(false) | bool)
+                 or (_shared_host_evidence | length > 0) }}
+
+        # Признак поднимается самим осмотром, поэтому расхождение возможно
+        # ровно в одном случае: значение перекрыто извне — дополнительной
+        # переменной командной строки, чьё старшинство выше set_fact. Молчать
+        # здесь нельзя: дальше плейбук распоряжается общими ресурсами узла как
+        # единственный владелец и рвёт соседу связность. Измерено на стенде:
+        # перезапись общего маршрутизатора, сужение worker_connections вчетверо,
+        # сброс межсетевого экрана с закрытием чужого порта.
+        - name: Не допустить работы как на одиночном узле при найденном соседе
+          ansible.builtin.assert:
+            that:
+              - shared_host | default(false) | bool
+            fail_msg: >-
+              На узле найдены файлы соседнего проекта, но признак совместного
+              размещения удерживается ложным: {{ _shared_host_evidence | join(', ') }}.
+              Осмотр поднимает признак сам, значит значение перекрыто снаружи —
+              обычно дополнительной переменной shared_host=false в командной строке
+              (её старшинство выше). Уберите перекрытие либо задайте shared_host=true
+              явно. Продолжать нельзя: дальше плейбук распорядится общим
+              маршрутизатором, пределами nginx и межсетевым экраном как
+              единственный владелец узла и оборвёт обслуживание соседа.
+            success_msg: >-
+              Соседний проект на узле обнаружен, действует уступчивый режим
+          when: _shared_host_evidence | length > 0
+
+        - name: Сообщить результат осмотра узла
+          ansible.builtin.debug:
+            msg: >-
+              Совместное размещение: {{ 'обнаружено' if (shared_host | bool) else 'не обнаружено' }}.
+              Чужие файлы: {{ _shared_host_evidence | join(', ') if _shared_host_evidence | length > 0 else 'нет' }}.
+              Каталоги, которые не удалось осмотреть (отсутствие признака не доказано):
+              {{ _shared_host_unreadable.keys() | list | join(', ')
+                 if _shared_host_unreadable | length > 0 else 'нет' }}.
+
+    # ===========================================================================
+    # Validations
+    # ===========================================================================
+
+    - name: Validate memory_reserve_share is set
+      ansible.builtin.assert:
+        that:
+          - memory_reserve_share is defined
+          - memory_reserve_share | float > 0
+          - memory_reserve_share | float < 1
+        fail_msg: >
+          memory_reserve_share is not set or out of range.
+          Задаётся в group_vars/all.yml (доля RAM, резервируемая под ядро
+          и системные службы, например 0.25).
+
+    - name: Validate max_concurrent_users is set
+      ansible.builtin.assert:
+        that:
+          - max_concurrent_users is defined
+          - max_concurrent_users | int >= 1
+        fail_msg: >
+          max_concurrent_users is not set or invalid.
+          Add it to inventory/hosts.yml (e.g. 10, 50, 200).
+
+    - name: Validate Squid proxy hostname is set when enabled
+      ansible.builtin.assert:
+        that:
+          - squid_proxy_hostname | length > 0
+          - squid_proxy_hostname != matrix_hostname
+          - squid_proxy_hostname != element_hostname
+          - squid_proxy_hostname != matrix_server_name
+        fail_msg: >
+          squid_proxy_hostname is empty or conflicts with another hostname.
+          Set a unique FQDN for the HTTPS forward proxy in group_vars/all.yml.
+      when: squid_proxy_enabled | default(false) | bool
+
+    - name: Validate LiveKit secrets are set
+      ansible.builtin.assert:
+        that:
+          - livekit_api_key != 'CHANGE_ME_LIVEKIT_KEY'
+          - livekit_api_secret != 'CHANGE_ME_LIVEKIT_SECRET'
+        fail_msg: >
+          LiveKit API key/secret are not configured.
+          Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+          Set livekit_api_key and livekit_api_secret in group_vars/all.yml.
+      when: livekit_enabled | default(false) | bool
+
+    - name: Validate LiveKit and coturn port ranges do not overlap
+      ansible.builtin.assert:
+        that:
+          - livekit_port_range_start | int > coturn_max_port | int
+            or livekit_port_range_end | int < coturn_min_port | int
+        fail_msg: >
+          LiveKit port range ({{ livekit_port_range_start }}–{{ livekit_port_range_end }})
+          overlaps with coturn relay range ({{ coturn_min_port }}–{{ coturn_max_port }}).
+          Adjust coturn_max_port or livekit_port_range_start to avoid conflict.
+      when: livekit_enabled | default(false) | bool
+
+    # =====================================================================
+    # Расчёт параметров от max_concurrent_users (U)
+    # =====================================================================
+    - name: Calculate service parameters from max_concurrent_users
+      vars:
+        u: "{{ max_concurrent_users | int }}"
+      ansible.builtin.set_fact:
+        # PostgreSQL: connections = U*2 + 10 overhead (admin, monitoring), min 30
+        pg_max_connections: "{{ [u | int * 2 + 10, 30] | max }}"
+        # Synapse DB pool: cp_min = U/10, cp_max = U/5
+        synapse_db_cp_min: "{{ [u | int / 10, 5] | max | int }}"
+        synapse_db_cp_max: "{{ [u | int / 5, 10] | max | int }}"
+        # coturn: total relay allocations (~50% in calls * 4 allocations)
+        coturn_total_quota: "{{ [u | int * 4, 100] | max }}"
+        # coturn: bps-capacity = max_bps * U * call_fraction, min = max_bps * 2
+        coturn_bps_capacity: "{{ [coturn_max_bps | int * u | int * coturn_call_fraction | float, coturn_max_bps | int * 2] | max | int }}"
+        # coturn: user-quota = U/2 + 4, min 8
+        coturn_user_quota: "{{ [(u | int / 2) | int + 4, 8] | max }}"
+        # coturn: TasksMax = U*8, min 128
+        coturn_tasks_max: "{{ [u | int * 8, 128] | max }}"
+        # Synapse: event_cache_size = U*1000, min 10000
+        synapse_event_cache_size: "{{ [u | int * 1000, 10000] | max }}"
+        # Synapse: rate limit bursts scaled to U
+        synapse_rc_message_burst: "{{ [u | int, 10] | max }}"
+        synapse_rc_login_burst: "{{ [(u | int / 3) | int, 3] | max }}"
+        # nginx: connection limits scaled to U
+        nginx_worker_connections: "{{ [u | int * 20, 256] | max }}"
+        nginx_per_ip_conn: "{{ [u | int * 5, 50] | max }}"
+        nginx_federation_conn: "{{ [u | int * 10, 100] | max }}"
+        nginx_stream_per_ip: "{{ [u | int * 5, 50] | max }}"
+        # nginx: zone size = 1m per 50 users, clamped 2m–10m
+        nginx_zone_size: "{{ [[u | int / 50 + 1, 2] | max | int, 10] | min }}m"
+
+    # =====================================================================
+    # Расчёт памяти: max(доля бюджета, минимум от U, абсолютный минимум)
+    # =====================================================================
+    # Предел службы — доля полной RAM узла, но не ниже нижней границы, при
+    # которой служба ещё работоспособна. Доля берётся от RAM, а не от «бюджета»:
+    # величина, которую в итоге проверяют на выполнимость, — сумма самих пределов.
+    # Каждый предел вдвое выше ожидаемого потребления службы: раздувшееся вдвое
+    # приложение остаётся внутри своего предела и не задевает соседей.
+    # Резерв под соседние проекты вычисляется по фактическим пределам их служб,
+    # а не задаётся числом: пределы соседа выводятся долями от памяти узла в его же
+    # плейбуке и меняются при его правках, поэтому вписанное вручную значение устаревает
+    # молча. Опрашиваем узел о том, что действует на нём сейчас.
+    - name: Collect memory limits of all systemd services
+      ansible.builtin.shell: |
+        set -o pipefail
+        # Свойства читаются ПО ИМЕНИ, а не по месту в строке. Порядок вывода
+        # systemd определяет сам и он не совпадает с порядком аргументов:
+        # измерено на узле — сначала MemoryMax, следом Id. Разбор по номеру поля
+        # давал ноль при любом состоянии узла, поэтому --value здесь не годится:
+        # без имён свойств строки неразличимы. Блоки юнитов разделены пустой
+        # строкой; последний блок закрывается в END.
+        systemctl show '*.service' --property=Id --property=MemoryMax 2>/dev/null \
+          | awk -F= '
+              /^Id=/        { id = $2 }
+              /^MemoryMax=/ { mm = $2 }
+              /^[[:space:]]*$/ {
+                if (id != "" && mm != "" && mm != "infinity" && mm != "0")
+                  print id" "mm
+                id = ""; mm = ""
+              }
+              END {
+                if (id != "" && mm != "" && mm != "infinity" && mm != "0")
+                  print id" "mm
+              }'
+      args:
+        executable: /bin/bash
+      register: _all_service_limits
+      changed_when: false
+      failed_when: false
+      # Задача только читает состояние узла и ничего не меняет, поэтому выполняется
+      # и в сухом прогоне: иначе он пропустил бы сбор, резерв вышел бы нулевым,
+      # и проверка бюджета в сухом прогоне давала бы отказ, которого в боевом нет.
+      check_mode: false
+      when:
+        - shared_host | default(false) | bool
+        - (memory_foreign_reserved_mb | default(0) | int) == 0
+
+    # Свои службы исключаются по именам юнитов; всё остальное с заданным пределом
+    # принадлежит соседям. Список свой, а не чужой: перечислять чужие службы значило бы
+    # знать состав соседа, который меняется без нашего ведома.
+    - name: Compute foreign memory reserve from neighbour service limits
+      ansible.builtin.set_fact:
+        _memory_foreign_computed_mb: >-
+          {{ (_all_service_limits.stdout_lines | default([])
+              | reject('match', '^(postgresql|matrix-synapse|coturn|livekit|lk-jwt)')
+              | map('regex_replace', '^\S+\s+', '')
+              | map('int') | sum / 1048576) | round | int }}
+      when:
+        - shared_host | default(false) | bool
+        - (memory_foreign_reserved_mb | default(0) | int) == 0
+        - _all_service_limits.stdout_lines | default([]) | length > 0
+
+    # Действующее значение выводится в СОБСТВЕННОЕ имя, которого нет ни в одном файле
+    # переменных. Прежде вычисленное клали обратно в memory_foreign_reserved_mb, и оно
+    # не могло его перекрыть: set_fact стоит ниже переменных командной строки по
+    # старшинству, а ноль объявлен и в образце group_vars, и в образце инвентаря.
+    # Самовычисление молча не работало ровно в штатной поставке — там, где переменная
+    # объявлена явно.
+    - name: Determine effective foreign memory reserve
+      ansible.builtin.set_fact:
+        memory_foreign_effective_mb: >-
+          {{ (memory_foreign_reserved_mb | default(0) | int)
+             if (memory_foreign_reserved_mb | default(0) | int) > 0
+             else (_memory_foreign_computed_mb | default(0) | int) }}
+
+    # Источник значения называется прямо: читатель отчёта не должен гадать,
+    # снято ли число с узла или подставлено оператором. При заданном вручную
+    # резерве сбор пропускается, и перечень юнитов пуст не потому, что их нет.
+    - name: Report computed foreign memory reserve
+      ansible.builtin.debug:
+        msg: >-
+          Резерв под соседние проекты: {{ memory_foreign_effective_mb }} МБ,
+          {{ 'задан вручную переменной memory_foreign_reserved_mb'
+             if (memory_foreign_reserved_mb | default(0) | int) > 0
+             else 'вычислен по пределам служб соседа, снятым с узла' }}.
+          Учтены юниты: {{ (_all_service_limits.stdout_lines | default([])
+            | reject('match', '^(postgresql|matrix-synapse|coturn|livekit|lk-jwt)')
+            | map('regex_replace', '\s+.*$', '') | list) | join(', ')
+            or 'перечня нет — значение не вычислялось' }}
+      when:
+        - shared_host | default(false) | bool
+        - (memory_foreign_effective_mb | default(0) | int) > 0
+
+    # Выделяемый объём считается ПЕРВЫМ и отдельной задачей: от него зависят пределы
+    # служб, а значение факта, вычисленного в том же вызове, соседним выражениям
+    # того же вызова недоступно.
+    - name: Calculate allocatable memory
+      vars:
+        ram: "{{ ansible_memtotal_mb | int }}"
+      ansible.builtin.set_fact:
+      ansible.builtin.set_fact:
+        # Выделяемый объём. При СОВМЕСТНОМ размещении — объявленная доля узла:
+        # разделение задано прямо (ai-proxy 35 %, Matrix 50 %, остальное ядру),
+        # а не выведено вычитанием доли соседа. Вычитание требовало знать его состав,
+        # который меняется без нашего ведома, и до первого его прогона давало ноль.
+        # При ОДИНОЧНОМ размещении — всё за вычетом резерва ядра, как прежде.
+        #
+        # Доля может быть превышена: если сумма НЕСНИЖАЕМЫХ пределов служб больше
+        # объявленной доли, берётся она — понижение ниже этих границ ломает службы,
+        # и притворяться, что проект помещается, значило бы получить отказ по памяти
+        # уже под нагрузкой. Превышение доли печатается отдельной строкой ниже.
+        memory_allocatable_mb: >-
+          {{ [ (ram | int * (memory_share_when_shared | default(0.50) | float)) | int,
+               (memory_min_postgresql | int) + (memory_min_synapse | int)
+               + (memory_min_coturn | int) + (memory_min_nginx | int)
+               + ((memory_min_livekit | int + memory_min_lk_jwt | int)
+                  if (livekit_enabled | default(false) | bool) else 0)
+               + ((memory_min_crowdsec | int + memory_min_crowdsec_bouncer | int)
+                  if (crowdsec_enabled | default(false) | bool) else 0) ] | max
+             if (shared_host | default(false) | bool)
+             else (ram | int * (1 - memory_reserve_share | float)) | int
+                  - (memory_foreign_effective_mb | int) }}
+
+    - name: Calculate memory limits for services
+      vars:
+        u: "{{ max_concurrent_users | int }}"
+      ansible.builtin.set_fact:
+        pg_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_postgresql | float) | int, u | int * 2, memory_min_postgresql | int] | max }}"
+        synapse_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_synapse | float) | int, u | int * 3, memory_min_synapse | int] | max }}"
+        coturn_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_coturn | float) | int, u | int * 1, memory_min_coturn | int] | max }}"
+        livekit_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_livekit | float) | int, u | int * 2, memory_min_livekit | int] | max }}"
+        lk_jwt_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_lk_jwt | float) | int, memory_min_lk_jwt | int] | max }}"
+        nginx_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_nginx | float) | int, memory_min_nginx | int] | max }}"
+        crowdsec_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_crowdsec | float) | int, memory_min_crowdsec | int] | max }}"
+        crowdsec_fw_bouncer_memory_mb: "{{ [(memory_allocatable_mb | int * memory_share_crowdsec_bouncer | float) | int, memory_min_crowdsec_bouncer | int] | max }}"
+
+    # =====================================================================
+    # Расчёт производных лимитов (WAL, NOFILE, etc.)
+    # =====================================================================
+    # Превышение объявленной доли — событие, о котором владелец узла должен узнать:
+    # ведущий проект рассчитывает свои 35 % от полной памяти узла, и если Matrix взял
+    # больше своей половины, суммарно они могут выйти за пределы узла.
+    - name: Предупредить о превышении объявленной доли памяти
+      ansible.builtin.debug:
+        msg: >-
+          ВНИМАНИЕ: Matrix взял {{ memory_allocatable_mb }} МБ — больше объявленной
+          доли в {{ (memory_share_when_shared | default(0.50) | float * 100) | int }} %
+          ({{ (ram | int * (memory_share_when_shared | default(0.50) | float)) | int }} МБ).
+          Причина: сумма неснижаемых пределов служб превышает долю, а понижение ниже
+          них ломает службы. Проверьте, помещается ли узел целиком: ведущий проект
+          считает свои 35 % от полной памяти и о превышении соседа не знает.
+          Уменьшить: отключить необязательные службы (livekit_enabled, crowdsec_enabled)
+          либо увеличить память узла.
+      vars:
+        ram: "{{ ansible_memtotal_mb | int }}"
+      when:
+        - shared_host | default(false) | bool
+        - (memory_allocatable_mb | int) > (ansible_memtotal_mb | int * (memory_share_when_shared | default(0.50) | float)) | int
+
+    - name: Calculate derived service limits
+      vars:
+        u: "{{ max_concurrent_users | int }}"
+      ansible.builtin.set_fact:
+        # PostgreSQL WAL: wal_buffers ~3% of shared_buffers, min 1 MB
+        pg_wal_buffers_mb: "{{ [(pg_memory_mb | int * 0.50 * 0.03) | int, 1] | max }}"
+        # PostgreSQL WAL: max_wal_size = 2x pg_memory_mb, min 256 MB
+        pg_max_wal_size_mb: "{{ [pg_memory_mb | int * 2, 256] | max }}"
+        # LimitNOFILE per service (file descriptor limits)
+        pg_nofile: "{{ [pg_max_connections | int * 3 + 256, 1024] | max }}"
+        synapse_nofile: "{{ [u | int * 20 + 1024, 4096] | max }}"
+        coturn_nofile: "{{ [coturn_total_quota | int * 2 + 1024, 4096] | max }}"
+        livekit_nofile: "{{ [u | int * 20 + 4096, 8192] | max }}"
+        nginx_nofile: "{{ [nginx_worker_connections | int * 4, 4096] | max }}"
+
+    # Признаки служб приводятся к логическому типу принудительно: командная
+    # строка передаёт значения строками, и "false" — непустая строка, истинная
+    # в шаблоне. Без приведения служба выключена для проверок (там | bool стоит)
+    # и включена для бюджета, отчего сумма завышается и проверка даёт ложный отказ.
+    - name: Calculate total memory allocation
+      ansible.builtin.set_fact:
+        # Общие службы узла в сумму НЕ входят, когда их пределы задаёт не этот проект:
+        # маршрутизация — при обнаруженном соседе, обнаружение вторжений — при внешней
+        # установке. Признак исключения совпадает с признаком, по которому пропускается
+        # сама задача, задающая предел: учитывать чужую память в своём бюджете значило бы
+        # считать её дважды, а расходиться этим двум признакам нельзя.
+        _total_memory_mb: >-
+          {{ pg_memory_mb | int + synapse_memory_mb | int + coturn_memory_mb | int
+             + (0 if (shared_host | default(false) | bool) else nginx_memory_mb | int)
+             + ((livekit_memory_mb | int + lk_jwt_memory_mb | int) if (livekit_enabled | default(false) | bool) else 0)
+             + ((crowdsec_memory_mb | int + crowdsec_fw_bouncer_memory_mb | int)
+                if (crowdsec_enabled | default(false) | bool
+                    and not (crowdsec_external | default(false) | bool)) else 0) }}
+
+    # Отказ развёртывания, а не предупреждение: узел, где сумма пределов
+    # превышает выделяемый объём, уходит в отказ по памяти под нагрузкой —
+    # то есть тогда, когда обслуживание и нужно. Предупреждение такой узел
+    # пропускало, и несоответствие обнаруживалось уже в работе.
+    - name: Assert memory plan fits the node
+      ansible.builtin.assert:
+        that:
+          - _total_memory_mb | int <= memory_allocatable_mb | int
+        fail_msg: >-
+          План памяти не помещается на узле: сумма пределов служб
+          {{ _total_memory_mb }} МБ при выделяемом объёме {{ memory_allocatable_mb }} МБ
+          (память узла {{ ansible_memtotal_mb }} МБ;
+          {{ 'узел делится с соседней службой, и этому проекту отведена доля '
+             ~ ((memory_share_when_shared | default(0.50) | float * 100) | int) ~ ' %'
+             if (shared_host | default(false) | bool)
+             else 'узел занят только этим проектом, резерв ядра '
+                  ~ ((memory_reserve_share | float * 100) | int) ~ ' %' }}).
+          Варианты: увеличить RAM узла; отключить необязательные службы
+          (livekit_enabled, crowdsec_enabled); понизить доли memory_share_*.
+        success_msg: >-
+          План памяти помещается: {{ _total_memory_mb }} из {{ memory_allocatable_mb }} МБ
+          выделяемых (RAM {{ ansible_memtotal_mb }} МБ)
+
+    # Совместное размещение: каждый проект считает бюджет от полной памяти узла, поэтому
+    # при соседе на том же узле резерв под него обязан быть задан — иначе обе проверки
+    # бюджета проходят независимо, а сумма пределов превышает память узла.
+    - name: Assert foreign memory reserve is set when sharing the host
+      ansible.builtin.assert:
+        that:
+          - (memory_foreign_effective_mb | int) > 0
+        fail_msg: >-
+          На узле обнаружен соседний проект, но резерв памяти под него равен нулю.
+          Резерв вычисляется автоматически — суммой пределов памяти чужих служб, снятых
+          с узла командой systemctl. Ноль означает одно из трёх, и различить их можно
+          по выводу задачи «Collect memory limits of all systemd services» выше:
+          перечень пуст — у служб соседа пределы памяти не заданы вовсе, и его
+          потребление ничем не ограничено; перечень непуст, а сумма ноль — разбор
+          вывода расходится с форматом systemctl на этой версии systemd; задача
+          пропущена — сбор не выполнялся. Значение можно задать
+          и вручную переменной memory_foreign_reserved_mb — заданное ненулевое имеет
+          преимущество над вычисленным.
+        success_msg: "Резерв под соседние проекты задан: {{ memory_foreign_effective_mb }} МБ"
+      when: shared_host | default(false) | bool
+
+    - name: Display capacity and memory budget
+      ansible.builtin.debug:
+        msg: >
+          Users: {{ max_concurrent_users }} |
+          RAM: {{ ansible_memtotal_mb }} MB |
+          Выделяемо: {{ memory_allocatable_mb }} MB (резерв {{ (memory_reserve_share | float * 100) | int }}%%) |
+          Total: {{ _total_memory_mb }} MB ||
+          PG: {{ pg_memory_mb }} MB, {{ pg_max_connections }} conn, NOFILE {{ pg_nofile }}, WAL {{ pg_max_wal_size_mb }} MB |
+          Synapse: {{ synapse_memory_mb }} MB, pool {{ synapse_db_cp_min }}–{{ synapse_db_cp_max }}, cache {{ synapse_event_cache_size }}, NOFILE {{ synapse_nofile }} |
+          coturn: {{ coturn_memory_mb }} MB, quota {{ coturn_total_quota }}/{{ coturn_user_quota }}, NOFILE {{ coturn_nofile }} |
+          nginx: {{ nginx_memory_mb }} MB, workers {{ nginx_worker_connections }}, zones {{ nginx_zone_size }}, NOFILE {{ nginx_nofile }}
+          {% if livekit_enabled | default(false) %}| LiveKit: {{ livekit_memory_mb }} MB, NOFILE {{ livekit_nofile }} | lk-jwt: {{ lk_jwt_memory_mb }} MB{% endif %}
+          {% if crowdsec_enabled | default(false) %}| CrowdSec: {{ crowdsec_memory_mb }} MB | fw-bouncer: {{ crowdsec_fw_bouncer_memory_mb }} MB{% endif %}
+
+  roles:
+    # Phase 1: Base system setup
+    - role: common
+      tags: [common]
+
+    # Phase 2: Database
+    - role: postgresql
+      tags: [postgresql, database]
+
+    # Phase 3: Synapse homeserver
+    - role: synapse
+      tags: [synapse]
+
+    # Phase 3a: Synapse admin CLI
+    - role: synadm
+      tags: [synapse, synadm]
+
+    # Phase 4: Nginx (HTTP-only initially for certbot)
+    - role: nginx
+      tags: [nginx]
+
+  tasks:
+    # Гарантировать, что nginx подхватил ВСЕ конфиги (включая новые домены)
+    # перед certbot webroot validation. Handler может не сработать если
+    # конфиги не менялись с прошлого запуска, поэтому — явный reload.
+    - name: Flush handlers before certbot
+      ansible.builtin.meta: flush_handlers
+
+    - name: Reload nginx to apply all configs before certbot
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
+      tags: [nginx, certbot]
+
+    # Phase 5: Obtain SSL certificates
+    - name: Include certbot role
+      ansible.builtin.include_role:
+        name: certbot
+      tags: [certbot, ssl]
+
+    # Phase 6: Switch nginx to full SSL config
+    - name: Re-check SSL certificate after certbot
+      ansible.builtin.stat:
+        path: "/etc/letsencrypt/live/{{ matrix_hostname }}/fullchain.pem"
+      register: post_certbot_ssl_cert
+      tags: [nginx, ssl]
+
+    - name: Deploy full SSL nginx config for Matrix
+      ansible.builtin.template:
+        src: roles/nginx/templates/matrix.conf.j2
+        dest: /etc/nginx/sites-available/matrix.conf
+        mode: "0644"
+      when: post_certbot_ssl_cert.stat.exists
+      notify: Reload nginx
+      tags: [nginx, ssl]
+
+    - name: Deploy full SSL nginx config for Element
+      ansible.builtin.template:
+        src: roles/nginx/templates/element.conf.j2
+        dest: /etc/nginx/sites-available/element.conf
+        mode: "0644"
+      when:
+        - post_certbot_ssl_cert.stat.exists
+        - element_hostname != matrix_hostname
+      notify: Reload nginx
+      tags: [nginx, ssl]
+
+    - name: Check if SSL certificate exists for matrix server_name
+      ansible.builtin.stat:
+        path: "/etc/letsencrypt/live/{{ matrix_server_name }}/fullchain.pem"
+      register: post_certbot_server_name_cert
+      when: server_name_needs_own_config | default(false) | bool
+      tags: [nginx, ssl]
+
+    - name: Deploy full SSL nginx config for server_name delegation
+      ansible.builtin.template:
+        src: roles/nginx/templates/server-name.conf.j2
+        dest: /etc/nginx/sites-available/server-name.conf
+        mode: "0644"
+      when:
+        - server_name_needs_own_config | default(false) | bool
+        - post_certbot_server_name_cert.stat.exists | default(false)
+      notify: Reload nginx
+      tags: [nginx, ssl]
+
+    # Squid HTTPS proxy: re-check cert and re-deploy stream config with SSL termination
+    - name: Check if SSL certificate exists for squid proxy hostname
+      ansible.builtin.stat:
+        path: "/etc/letsencrypt/live/{{ squid_proxy_hostname }}/fullchain.pem"
+      register: post_certbot_squid_proxy_cert
+      when: squid_proxy_enabled | default(false) | bool
+      tags: [nginx, ssl, squid]
+
+    - name: Set squid_proxy_cert_exists fact after certbot
+      ansible.builtin.set_fact:
+        squid_proxy_cert_exists: "{{ post_certbot_squid_proxy_cert.stat.exists | default(false) }}"
+      when: squid_proxy_enabled | default(false) | bool
+      tags: [nginx, ssl, squid]
+
+    - name: Default squid_proxy_cert_exists to false when proxy disabled
+      ansible.builtin.set_fact:
+        squid_proxy_cert_exists: false
+      when: not (squid_proxy_enabled | default(false) | bool)
+      tags: [nginx, ssl, squid]
+
+    - name: Re-deploy Matrix upstream definitions after certbot
+      ansible.builtin.template:
+        src: roles/nginx/templates/10-matrix-upstreams.conf.j2
+        dest: /etc/nginx/stream.d/10-matrix-upstreams.conf
+        mode: "0644"
+      when:
+        - squid_proxy_enabled | default(false) | bool
+        - squid_proxy_cert_exists | default(false) | bool
+      notify: Reload nginx
+      tags: [nginx, ssl, squid]
+
+    - name: Re-deploy Matrix SNI map entries after certbot
+      ansible.builtin.template:
+        src: roles/nginx/templates/sni-map.d/matrix.conf.j2
+        dest: /etc/nginx/stream.d/sni-map.d/matrix.conf
+        mode: "0644"
+      when:
+        - squid_proxy_enabled | default(false) | bool
+        - squid_proxy_cert_exists | default(false) | bool
+      notify: Reload nginx
+      tags: [nginx, ssl, squid]
+
+    - name: Deploy Matrix Squid SSL termination server after certbot
+      ansible.builtin.template:
+        src: roles/nginx/templates/10-matrix-squid-ssl.conf.j2
+        dest: /etc/nginx/stream.d/10-matrix-squid-ssl.conf
+        mode: "0644"
+      when:
+        - squid_proxy_enabled | default(false) | bool
+        - squid_proxy_cert_exists | default(false) | bool
+      notify: Reload nginx
+      tags: [nginx, ssl, squid]
+
+    - name: Test nginx configuration
+      ansible.builtin.command:
+        cmd: nginx -t
+      changed_when: false
+      tags: [nginx, ssl]
+
+    # Phase 7: coturn
+    - name: Include coturn role
+      ansible.builtin.include_role:
+        name: coturn
+      tags: [coturn]
+
+    # Phase 8: Element Web
+    - name: Include element_web role
+      ansible.builtin.include_role:
+        name: element_web
+      tags: [element]
+
+    # Phase 9: LiveKit (Element Call / MatrixRTC)
+    - name: Include livekit role
+      ansible.builtin.include_role:
+        name: livekit
+      when: livekit_enabled | default(false) | bool
+      tags: [livekit]
+
+    # Phase 10: CrowdSec IPS
+    - name: Include crowdsec role
+      ansible.builtin.include_role:
+        name: crowdsec
+      when: crowdsec_enabled | default(false) | bool
+      tags: [crowdsec, security]
+
+    # Phase 11: Final reload
+    - name: Final nginx reload
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
+      tags: [nginx]
+

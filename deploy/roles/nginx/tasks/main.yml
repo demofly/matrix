@@ -1,0 +1,521 @@
+---
+# [AITS] 2026-08-30T11:03:55Z
+# ===========================================================================
+# Calculate nginx parameters (self-contained: role works with --tags nginx)
+# ===========================================================================
+
+- name: Calculate nginx parameters from max_concurrent_users
+  vars:
+    u: "{{ max_concurrent_users | int }}"
+  ansible.builtin.set_fact:
+    nginx_worker_connections: "{{ [u | int * 20, 256] | max }}"
+    nginx_per_ip_conn: "{{ [u | int * 5, 50] | max }}"
+    nginx_federation_conn: "{{ [u | int * 10, 100] | max }}"
+    nginx_stream_per_ip: "{{ [u | int * 5, 50] | max }}"
+    nginx_zone_size: "{{ [[u | int / 50 + 1, 2] | max | int, 10] | min }}m"
+    # Предел памяти — доля полной RAM узла, как и у прочих служб бюджета;
+    # значение из плейбука имеет приоритет, здесь — автономный расчёт для
+    # запуска роли отдельно (по тегу nginx)
+    nginx_memory_mb: "{{ [(ansible_memtotal_mb | int * memory_share_nginx | float) | int, memory_min_nginx | default(24) | int] | max }}"
+  when: nginx_worker_connections is not defined
+
+- name: Calculate nginx NOFILE limit
+  ansible.builtin.set_fact:
+    nginx_nofile: "{{ [nginx_worker_connections | int * 4, 4096] | max }}"
+  when: nginx_nofile is not defined
+
+# ===========================================================================
+
+# nginx на узле один и разделяется с соседними проектами, а его перезапуск
+# при совместном размещении запрещён (гонка за порт при перезапуске рвёт
+# соединения соседа). Поэтому версия не подтягивается принудительно: пакет
+# лишь устанавливается, если его нет, а обновление — забота владельца порта 443.
+- name: Install nginx with stream module (version left to the port 443 owner)
+  ansible.builtin.apt:
+    name:
+      - nginx
+      - libnginx-mod-stream
+    state: present
+
+- name: Remove default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+# ===========================================================================
+# Общая потоковая инфраструктура узла
+# ===========================================================================
+# Каталоги создаются всегда: они нужны самому Matrix под его собственные файлы,
+# а их создание аддитивно и соседу не мешает.
+
+- name: Create stream.d directory for stream configs
+  ansible.builtin.file:
+    path: /etc/nginx/stream.d
+    state: directory
+    mode: "0755"
+
+- name: Create SNI map fragment directory
+  ansible.builtin.file:
+    path: /etc/nginx/stream.d/sni-map.d
+    state: directory
+    mode: "0755"
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе (shared_host): worker_connections и
+# worker_rlimit_nofile — строки единственного на узле /etc/nginx/nginx.conf,
+# общего для всех размещённых проектов. Значение Matrix выведено из числа его
+# пользователей; записанное поверх, оно сузило бы предел соседа, а записанное
+# соседом поверх нашего — наш. На общем узле этими строками распоряжается
+# владелец nginx.conf (проект, держащий порт 443). Пропуск касается только
+# повышения предела: виртуальные хосты и потоковые файлы Matrix
+# разворачиваются в обоих случаях.
+- name: Tune nginx worker_connections
+  ansible.builtin.lineinfile:
+    path: /etc/nginx/nginx.conf
+    regexp: '^\s*worker_connections'
+    line: "\tworker_connections {{ nginx_worker_connections }};"
+  when: not (shared_host | default(false) | bool)
+  notify: Restart nginx
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе — по той же причине, что и строка выше:
+# предел дескрипторов задаётся всему демону, а демон на узле один.
+- name: Set nginx worker_rlimit_nofile
+  ansible.builtin.lineinfile:
+    path: /etc/nginx/nginx.conf
+    regexp: '^worker_rlimit_nofile'
+    line: "worker_rlimit_nofile {{ nginx_nofile }};"
+    insertbefore: '^events'
+  when: not (shared_host | default(false) | bool)
+  notify: Restart nginx
+
+- name: Сообщить о пропуске настройки общего nginx.conf
+  ansible.builtin.debug:
+    msg: >-
+      Обнаружен соседний проект: worker_connections ({{ nginx_worker_connections }})
+      и worker_rlimit_nofile ({{ nginx_nofile }}) в общем /etc/nginx/nginx.conf
+      не изменяются — этими пределами распоряжается владелец узла.
+  when: shared_host | default(false) | bool
+
+# Migration: remove old blockinfile marker (pre-modular era)
+- name: "Migration: remove old stream block marker from nginx.conf"
+  ansible.builtin.blockinfile:
+    path: /etc/nginx/nginx.conf
+    marker: "# {mark} ANSIBLE MANAGED - stream block"
+    state: absent
+
+- name: Прочитать nginx.conf для проверки включения каталога stream.d
+  ansible.builtin.slurp:
+    src: /etc/nginx/nginx.conf
+  register: _nginx_conf_raw
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе, если включение каталога stream.d в
+# nginx.conf уже есть: блок stream{} — структура общего файла, и правит её
+# владелец узла (маркер у обоих проектов один, поэтому вторая запись не нужна).
+# Исключение — включения нет вовсе: тогда ни один файл из stream.d не читается,
+# и собственные потоковые конфигурации Matrix мертвы. Такой узел не «занят
+# соседом», а не настроен ни кем, и структуру создаём мы.
+- name: Ensure stream block exists in nginx.conf
+  ansible.builtin.blockinfile:
+    path: /etc/nginx/nginx.conf
+    marker: "# {mark} ANSIBLE MANAGED - nginx stream block"
+    insertafter: EOF
+    block: |
+      stream {
+          include /etc/nginx/stream.d/*.conf;
+      }
+  when: >-
+    not (shared_host | default(false) | bool)
+    or not (_nginx_conf_raw.content | b64decode
+            is search('(?m)^\s*include\s+/etc/nginx/stream\.d/\*\.conf'))
+  # Уведомление остаётся перезапуском: появление блока stream{} на узле, где
+  # его не было, требует загрузки динамического модуля stream, а её перезагрузка
+  # не выполняет. При обнаруженном соседе обработчик сам вырождается в reload
+  # (roles/nginx/handlers/main.yml), поэтому чужие соединения не рвутся.
+  notify: Restart nginx
+
+- name: Проверить наличие общего маршрутизатора SNI
+  ansible.builtin.stat:
+    path: /etc/nginx/stream.d/00-sni-router.conf
+  register: _sni_router_stat
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе, если файл уже существует:
+# 00-sni-router.conf — общий ресурс узла (единственный слушатель порта 443,
+# разводящий соединения по именам SNI). Две редакции этого файла у двух проектов
+# означали бы, что каждое развёртывание возвращает свою — гонка за общий ресурс.
+# Проверки принадлежности файла и остановки развёртывания больше нет: при
+# найденном соседе Matrix уступает маршрутизатор и берёт свои маршруты из
+# собственного фрагмента sni-map.d/matrix.conf, который разворачивается всегда.
+# Исключение — файла нет вовсе: порт 443 тогда не слушает никто, и узел
+# неработоспособен независимо от соседства. В этом случае разворачиваем свою
+# редакцию как стартовую; владелец узла заменит её своей при своём прогоне.
+- name: Deploy shared SNI router
+  ansible.builtin.template:
+    src: 00-sni-router.conf.j2
+    dest: /etc/nginx/stream.d/00-sni-router.conf
+    mode: "0644"
+  when: >-
+    not (shared_host | default(false) | bool)
+    or not _sni_router_stat.stat.exists
+  notify: Reload nginx
+
+- name: Сообщить о пропуске общего маршрутизатора SNI
+  ansible.builtin.debug:
+    msg: >-
+      Обнаружен соседний проект: /etc/nginx/stream.d/00-sni-router.conf оставлен
+      владельцу узла, редакция Matrix не применяется. Маршруты Matrix берутся из
+      sni-map.d/matrix.conf и разворачиваются как обычно, а пределы числа соединений
+      Matrix действуют в его собственных блоках на его порту и от этого файла
+      не зависят.
+  when:
+    - shared_host | default(false) | bool
+    - _sni_router_stat.stat.exists
+
+# ===========================================================================
+# Migration: remove old monolithic stream config
+# ===========================================================================
+
+- name: "Migration: remove old monolithic Matrix stream config"
+  ansible.builtin.file:
+    path: /etc/nginx/stream.d/ssl-routing.conf
+    state: absent
+  notify: Reload nginx
+
+# ===========================================================================
+# Squid HTTPS proxy: cert check for conditional stream configs
+# ===========================================================================
+
+- name: Check if SSL certificate exists for squid proxy hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ squid_proxy_hostname }}/fullchain.pem"
+  register: squid_proxy_ssl_cert
+  when: squid_proxy_enabled | default(false) | bool
+
+- name: Set squid_proxy_cert_exists fact for stream template
+  ansible.builtin.set_fact:
+    squid_proxy_cert_exists: "{{ squid_proxy_ssl_cert.stat.exists | default(false) }}"
+  when: squid_proxy_enabled | default(false) | bool
+
+- name: Default squid_proxy_cert_exists to false when proxy disabled
+  ansible.builtin.set_fact:
+    squid_proxy_cert_exists: false
+  when: not (squid_proxy_enabled | default(false) | bool)
+
+# ===========================================================================
+# Deploy project-specific stream configs
+# ===========================================================================
+
+- name: Deploy Matrix upstream definitions
+  ansible.builtin.template:
+    src: 10-matrix-upstreams.conf.j2
+    dest: /etc/nginx/stream.d/10-matrix-upstreams.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Deploy Matrix SNI map entries
+  ansible.builtin.template:
+    src: sni-map.d/matrix.conf.j2
+    dest: /etc/nginx/stream.d/sni-map.d/matrix.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Deploy Matrix Squid SSL termination server
+  ansible.builtin.template:
+    src: 10-matrix-squid-ssl.conf.j2
+    dest: /etc/nginx/stream.d/10-matrix-squid-ssl.conf
+    mode: "0644"
+  when:
+    - squid_proxy_enabled | default(false) | bool
+    - squid_proxy_cert_exists | default(false) | bool
+  notify: Reload nginx
+
+- name: Remove Matrix Squid SSL termination when disabled
+  ansible.builtin.file:
+    path: /etc/nginx/stream.d/10-matrix-squid-ssl.conf
+    state: absent
+  when: not (squid_proxy_enabled | default(false) | bool) or not (squid_proxy_cert_exists | default(false) | bool)
+  notify: Reload nginx
+
+# ===========================================================================
+# HTTP context: rate limiting, SSL params, sites
+# ===========================================================================
+
+- name: Deploy rate limiting config
+  ansible.builtin.template:
+    src: rate-limiting.conf.j2
+    dest: /etc/nginx/conf.d/rate-limiting.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Create nginx snippet directory for SSL params
+  ansible.builtin.file:
+    path: /etc/nginx/snippets
+    state: directory
+    mode: "0755"
+
+- name: Deploy SSL parameters snippet
+  ansible.builtin.copy:
+    dest: /etc/nginx/snippets/ssl-params.conf
+    mode: "0644"
+    content: |
+      ssl_protocols TLSv1.2 TLSv1.3;
+      ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
+      ssl_prefer_server_ciphers off;
+      ssl_session_timeout 1d;
+      ssl_session_cache shared:SSL:10m;
+      ssl_session_tickets off;
+      ssl_stapling on;
+      ssl_stapling_verify on;
+      add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+      add_header X-Frame-Options DENY always;
+      add_header X-Content-Type-Options nosniff always;
+      add_header X-XSS-Protection "1; mode=block" always;
+  notify: Reload nginx
+
+# Phase 1: HTTP-only config for certbot webroot validation
+- name: Check if SSL certificate exists for matrix hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ matrix_hostname }}/fullchain.pem"
+  register: matrix_ssl_cert
+
+# Matrix config (includes HTTP port 80 block for certbot + HTTPS)
+- name: Deploy HTTP-only nginx config for Matrix (pre-SSL)
+  ansible.builtin.template:
+    src: matrix-http.conf.j2
+    dest: /etc/nginx/sites-available/matrix.conf
+    mode: "0644"
+  when: not matrix_ssl_cert.stat.exists
+  notify: Reload nginx
+
+- name: Deploy full SSL nginx config for Matrix
+  ansible.builtin.template:
+    src: matrix.conf.j2
+    dest: /etc/nginx/sites-available/matrix.conf
+    mode: "0644"
+  when: matrix_ssl_cert.stat.exists
+  notify: Reload nginx
+
+# Element config — только если домен отличается от matrix_hostname
+- name: Deploy HTTP-only nginx config for Element (pre-SSL)
+  ansible.builtin.template:
+    src: element-http.conf.j2
+    dest: /etc/nginx/sites-available/element.conf
+    mode: "0644"
+  when:
+    - element_hostname != matrix_hostname
+    - not matrix_ssl_cert.stat.exists
+  notify: Reload nginx
+
+- name: Deploy full SSL nginx config for Element
+  ansible.builtin.template:
+    src: element.conf.j2
+    dest: /etc/nginx/sites-available/element.conf
+    mode: "0644"
+  when:
+    - element_hostname != matrix_hostname
+    - matrix_ssl_cert.stat.exists
+  notify: Reload nginx
+
+- name: Remove Element config if same domain as Matrix
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/sites-available/element.conf
+    - /etc/nginx/sites-enabled/element.conf
+  when: element_hostname == matrix_hostname
+  notify: Reload nginx
+
+# Server-name config — отдельный конфиг для .well-known делегации.
+# Нужен только когда matrix_server_name отличается И от matrix_hostname, И от element_hostname.
+# Если matrix_server_name == element_hostname — делегация встроена в element.conf.
+# Если matrix_server_name == matrix_hostname — делегация встроена в matrix.conf.
+- name: Set server_name_needs_own_config fact
+  ansible.builtin.set_fact:
+    server_name_needs_own_config: >-
+      {{ matrix_server_name != matrix_hostname
+         and matrix_server_name != element_hostname }}
+
+- name: Check if SSL certificate exists for matrix server_name
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ matrix_server_name }}/fullchain.pem"
+  register: server_name_ssl_cert
+  when: server_name_needs_own_config | bool
+
+- name: Deploy HTTP-only nginx config for server_name (pre-SSL)
+  ansible.builtin.template:
+    src: server-name-http.conf.j2
+    dest: /etc/nginx/sites-available/server-name.conf
+    mode: "0644"
+  when:
+    - server_name_needs_own_config | bool
+    - not (server_name_ssl_cert.stat.exists | default(false))
+  notify: Reload nginx
+
+- name: Deploy full SSL nginx config for server_name
+  ansible.builtin.template:
+    src: server-name.conf.j2
+    dest: /etc/nginx/sites-available/server-name.conf
+    mode: "0644"
+  when:
+    - server_name_needs_own_config | bool
+    - server_name_ssl_cert.stat.exists | default(false)
+  notify: Reload nginx
+
+- name: Enable server-name nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/server-name.conf
+    dest: /etc/nginx/sites-enabled/server-name.conf
+    state: link
+  when: server_name_needs_own_config | bool
+  notify: Reload nginx
+
+- name: Remove server-name config if handled by another config
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/sites-available/server-name.conf
+    - /etc/nginx/sites-enabled/server-name.conf
+  when: not (server_name_needs_own_config | bool)
+  notify: Reload nginx
+
+# TURN hostname — HTTP-only config for certbot webroot validation.
+# coturn handles its own TLS; nginx only serves ACME challenges on port 80.
+# Needed only when turn_hostname is a unique domain not covered by other configs.
+- name: Set turn_hostname_unique fact
+  ansible.builtin.set_fact:
+    turn_hostname_unique: >-
+      {{ turn_hostname != matrix_hostname
+         and turn_hostname != element_hostname
+         and turn_hostname != matrix_server_name }}
+
+- name: Deploy HTTP-only nginx config for TURN hostname
+  ansible.builtin.template:
+    src: turn-http.conf.j2
+    dest: /etc/nginx/sites-available/turn.conf
+    mode: "0644"
+  when: turn_hostname_unique | bool
+  notify: Reload nginx
+
+- name: Enable TURN hostname nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/turn.conf
+    dest: /etc/nginx/sites-enabled/turn.conf
+    state: link
+  when: turn_hostname_unique | bool
+  notify: Reload nginx
+
+- name: Remove TURN config if hostname covered by another config
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/sites-available/turn.conf
+    - /etc/nginx/sites-enabled/turn.conf
+  when: not (turn_hostname_unique | bool)
+  notify: Reload nginx
+
+# Squid HTTPS proxy domain — HTTP config for certbot + forward proxy
+- name: Deploy HTTP nginx config for Squid proxy domain
+  ansible.builtin.template:
+    src: squid-proxy-http.conf.j2
+    dest: /etc/nginx/sites-available/squid-proxy.conf
+    mode: "0644"
+  when: squid_proxy_enabled | default(false) | bool
+  notify: Reload nginx
+
+- name: Enable Squid proxy domain nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/squid-proxy.conf
+    dest: /etc/nginx/sites-enabled/squid-proxy.conf
+    state: link
+  when: squid_proxy_enabled | default(false) | bool
+  notify: Reload nginx
+
+- name: Remove Squid proxy domain nginx config if disabled
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/sites-available/squid-proxy.conf
+    - /etc/nginx/sites-enabled/squid-proxy.conf
+  when: not (squid_proxy_enabled | default(false) | bool)
+  notify: Reload nginx
+
+# Squid default proxy
+- name: Deploy Squid default proxy config
+  ansible.builtin.template:
+    src: squid-default.conf.j2
+    dest: /etc/nginx/sites-available/squid-default.conf
+    mode: "0644"
+  notify: Reload nginx
+
+# Enable sites
+- name: Enable Matrix nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/matrix.conf
+    dest: /etc/nginx/sites-enabled/matrix.conf
+    state: link
+  notify: Reload nginx
+
+- name: Enable Element nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/element.conf
+    dest: /etc/nginx/sites-enabled/element.conf
+    state: link
+  when: element_hostname != matrix_hostname
+  notify: Reload nginx
+
+- name: Enable Squid default proxy site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/squid-default.conf
+    dest: /etc/nginx/sites-enabled/squid-default.conf
+    state: link
+  notify: Reload nginx
+
+- name: Test nginx configuration
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false
+
+# Memory limit via systemd
+- name: Create systemd override directory for nginx
+  ansible.builtin.file:
+    path: /etc/systemd/system/nginx.service.d
+    state: directory
+    mode: "0755"
+
+# Прежде записанный файл предела убирается при обнаруженном соседе: уступка без
+# уборки следа неполна — файл продолжает действовать и побеждает файл владельца,
+# поскольку стоит по алфавиту позже. Измерено на боевом узле: предел, оставшийся
+# от прошлого прогона, не давал службе перезагрузиться.
+- name: Убрать собственный предел памяти nginx при обнаруженном соседе
+  ansible.builtin.file:
+    path: /etc/systemd/system/nginx.service.d/memory-limit.conf
+    state: absent
+  when: shared_host | default(false) | bool
+  notify: Restart nginx
+
+- name: Deploy systemd memory limit for nginx
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nginx.service.d/memory-limit.conf
+    mode: "0644"
+    content: |
+      [Service]
+      MemoryMax={{ nginx_memory_mb }}M
+      LimitNOFILE={{ nginx_nofile }}
+  notify: Restart nginx
+  # ПРОПУСКАЕТСЯ при обнаруженном соседе: на общем узле nginx один, и предел его
+  # памяти — общий ресурс. Два drop-in-файла с разными значениями молча
+  # переопределяли бы друг друга по алфавиту имени; предел задаёт владелец узла.
+  when: not (shared_host | default(false) | bool)
+
+- name: Reload systemd after nginx override
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Enable and start nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: started
+    enabled: true

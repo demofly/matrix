@@ -1,0 +1,79 @@
+@startuml C3-deployment
+!theme plain
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 11
+skinparam linetype ortho
+
+title Развёртывание Matrix на узле совместного размещения
+
+actor "Участник\n(клиент Matrix)" as user
+actor "Администратор" as admin
+
+cloud "Внешние системы" as ext {
+  rectangle "Другие серверы\nMatrix" as federation
+  rectangle "call.element.io\n(приложение звонков)" as callapp #FFE0B2
+  rectangle "Let's Encrypt" as le
+  rectangle "Репозитории пакетов\nи GitHub" as repos
+}
+
+node "Узел (Ubuntu/Debian)" as host {
+
+  rectangle "Общее для проектов узла" as shared #E1F5FE {
+    rectangle "Маршрутизатор SNI\nnginx stream :443" as sni
+    rectangle "Межсетевой экран\n(UFW)" as fw
+  }
+
+  rectangle "Соседний проект" as neighbour #ECEFF1 {
+    rectangle "Squid\n(AI Assistants Proxy)" as squid
+  }
+
+  rectangle "Matrix" as matrix #E8F5E9 {
+    rectangle "nginx\n:8443 приложения\n:8448 федерация" as nginx
+    rectangle "Synapse\nсервер Matrix" as synapse
+    database "PostgreSQL" as pg
+    rectangle "Element Web\nвеб-клиент" as element
+    rectangle "LiveKit\nсервер потоков\n:7881, 55000-60000/udp" as livekit
+    rectangle "Служба авторизации\nMatrixRTC (локально)" as lkjwt
+    rectangle "coturn\n:3478, :5349\n49152-54999/udp" as coturn
+    rectangle "CrowdSec\nобнаружение вторжений" as crowdsec
+  }
+}
+
+user --> sni : TLS :443\n(имя SNI)
+user --> coturn : установление канала
+user --> livekit : медиапотоки (UDP)
+user ..> callapp : загрузка приложения\nзвонков (веб-клиент)
+admin --> synapse : synadm\n(локально на узле)
+
+sni --> nginx : имена Matrix\nи веб-клиента
+sni --> squid : прочие имена\n(бэкенд по умолчанию)
+
+nginx --> synapse : запросы клиентов
+nginx --> element : статические файлы
+nginx --> lkjwt : выдача разрешений
+synapse --> pg : хранение
+lkjwt --> synapse : проверка учётных данных
+crowdsec --> nginx : чтение журналов
+crowdsec --> fw : блокировка адресов
+
+federation --> nginx : :8448
+nginx ..> le : продление сертификатов
+host ..> repos : установка и обновление
+
+note right of shared
+  Создаётся первым
+  развернувшимся проектом.
+  Каждый проект добавляет
+  свои записи карты имён,
+  чужие не трогает.
+end note
+
+note bottom of callapp
+  Внешняя зависимость:
+  приложение звонков грузится
+  со стороннего адреса,
+  медиапотоки идут через свой
+  сервер потоков (GAP-014).
+end note
+
+@enduml

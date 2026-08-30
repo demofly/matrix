@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+# HTTP-only config for certbot webroot validation (Phase 1)
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ element_hostname }};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}

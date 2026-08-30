@@ -1,0 +1,181 @@
+# {{ ansible_managed }}
+# Matrix Synapse — full SSL configuration (Phase 2)
+
+# HTTP → HTTPS redirect
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ matrix_hostname }};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# Main HTTPS server — client API
+# Порт 8443: внутренний, принимает соединения от stream-модуля (SNI-роутинг с 443)
+# proxy_protocol: SNI router передаёт реальный IP клиента через PROXY protocol
+server {
+    listen 8443 ssl http2 proxy_protocol;
+    listen [::]:8443 ssl http2 proxy_protocol;
+    server_name {{ matrix_hostname }};
+
+    # Restore real client IP from PROXY protocol (SNI router on localhost)
+    set_real_ip_from 127.0.0.1;
+    set_real_ip_from ::1;
+    real_ip_header proxy_protocol;
+
+    ssl_certificate /etc/letsencrypt/live/{{ matrix_hostname }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ matrix_hostname }}/privkey.pem;
+    include /etc/nginx/snippets/ssl-params.conf;
+
+    client_max_body_size {{ synapse_max_upload_size }};
+
+    # .well-known delegation for federation
+    location /.well-known/matrix/server {
+        default_type application/json;
+        return 200 '{"m.server": "{{ matrix_hostname }}:443"}';
+    }
+
+    location /.well-known/matrix/client {
+        default_type application/json;
+        add_header Access-Control-Allow-Origin *;
+{% if livekit_enabled | default(false) %}
+        return 200 '{"m.homeserver": {"base_url": "https://{{ matrix_hostname }}"}, "org.matrix.msc3814": true, "org.matrix.msc4143.rtc_foci": [{"type": "livekit", "livekit_service_url": "https://{{ matrix_hostname }}/_livekit/jwt"}]}';
+{% else %}
+        return 200 '{"m.homeserver": {"base_url": "https://{{ matrix_hostname }}"}, "org.matrix.msc3814": true}';
+{% endif %}
+    }
+
+    # Connection limit per IP (scaled to U={{ max_concurrent_users }})
+    limit_conn per_ip_conn {{ nginx_per_ip_conn }};
+
+{% if livekit_enabled | default(false) %}
+    # lk-jwt-service: Matrix → LiveKit JWT token bridge
+    location ^~ /_livekit/jwt/ {
+        proxy_pass http://127.0.0.1:{{ lk_jwt_service_port }}/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # LiveKit SFU: WebSocket signaling
+    location ^~ /_livekit/sfu/ {
+        proxy_pass http://127.0.0.1:{{ livekit_api_port }}/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_buffering off;
+    }
+{% endif %}
+
+    # Synapse Client-Server API
+    location ~* ^(\/_matrix|\/_synapse\/client) {
+        limit_req zone=matrix_api burst=20 nodelay;
+
+        proxy_pass http://127.0.0.1:8008;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $host;
+
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+
+        # Потоковая передача в обе стороны без буферизации.
+        # Тело запроса не накапливается (загрузка до {{ synapse_max_upload_size }}),
+        # ответ отдаётся клиенту по мере поступления, временные файлы не создаются.
+        # Для файлов такого размера буферизация всё равно бесполезна — она лишь
+        # удерживала бы память и дисковое пространство узла.
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_max_temp_file_size 0;
+        # Минимально разумные буферы: заголовки ответа целиком помещаются в 4 КБ
+        proxy_buffer_size 4k;
+        proxy_buffers 4 4k;
+        client_body_buffer_size 16k;
+
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Login/registration — stricter rate limiting
+    location ~* ^/_matrix/client/(r0|v3)/(login|register) {
+        limit_req zone=matrix_login burst=5 nodelay;
+
+        proxy_pass http://127.0.0.1:8008;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $host;
+    }
+
+    # Synapse Admin API — localhost only
+    location /_synapse/admin {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+
+        proxy_pass http://127.0.0.1:8008;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $host;
+    }
+
+{% if element_hostname == matrix_hostname %}
+    # Element Web — same domain as Synapse
+    location / {
+        root /var/www/element;
+        index index.html;
+        try_files $uri $uri/ /index.html;
+    }
+{% else %}
+    location / {
+        return 404;
+    }
+{% endif %}
+}
+
+# Federation listener on port 8448
+server {
+    listen 8448 ssl http2;
+    listen [::]:8448 ssl http2;
+    server_name {{ matrix_hostname }};
+
+    ssl_certificate /etc/letsencrypt/live/{{ matrix_hostname }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ matrix_hostname }}/privkey.pem;
+    include /etc/nginx/snippets/ssl-params.conf;
+
+    client_max_body_size {{ synapse_max_upload_size }};
+
+    # Rate limit federation traffic per IP
+    limit_req zone=matrix_federation burst=60 nodelay;
+    limit_conn per_ip_conn {{ nginx_federation_conn }};
+
+    location / {
+        proxy_pass http://127.0.0.1:8008;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $host;
+
+        # Обмен крупными файлами между федеративными серверами — потоком,
+        # без накопления тела запроса, ответа и временных файлов
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_max_temp_file_size 0;
+        proxy_buffer_size 4k;
+        proxy_buffers 4 4k;
+        client_body_buffer_size 16k;
+
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

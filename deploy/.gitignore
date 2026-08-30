@@ -1,0 +1,5 @@
+# Ansible retry files
+*.retry
+
+# Ansible fact cache (ansible.cfg: fact_caching = jsonfile)
+.ansible_fact_cache/

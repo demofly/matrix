@@ -1,0 +1,11 @@
+---
+# Диапазон портов для TURN relay
+coturn_min_port: 49152
+coturn_max_port: 65535
+
+# Макс. bandwidth на одну TURN-сессию (bytes/s)
+# 3 MB/s = 24 Mbps — покрывает 1080p Full HD с запасом
+coturn_max_bps: 3145728
+
+# Доля пользователей, одновременно находящихся в звонках (0.0–1.0)
+coturn_call_fraction: 0.5

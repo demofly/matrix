@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# Matrix: upstream definitions (stream context)
+
+upstream matrix_https {
+    server 127.0.0.1:8443;
+}
+{% if squid_proxy_enabled | default(false) and squid_proxy_cert_exists | default(false) %}
+
+upstream squid_ssl_backend {
+    server 127.0.0.1:{{ squid_ssl_termination_port }};
+}
+{% endif %}

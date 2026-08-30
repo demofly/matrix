@@ -1,0 +1,74 @@
+# {{ ansible_managed }}
+# coturn TURN/STUN server configuration
+
+# Listener: only external IP (skip loopback/IPv6 — clients connect from internet)
+listening-ip={{ ansible_default_ipv4.address }}
+listening-port=3478
+tls-listening-port=5349
+
+# Relay port range
+min-port={{ coturn_min_port }}
+max-port={{ coturn_max_port }}
+
+# Use fingerprint in TURN messages
+fingerprint
+
+# Long-term credential mechanism with shared secret
+use-auth-secret
+static-auth-secret={{ coturn_auth_secret }}
+
+# Realm
+realm={{ matrix_server_name }}
+
+# TLS certificates
+cert=/etc/turnserver/fullchain.pem
+pkey=/etc/turnserver/privkey.pem
+
+# Logging
+log-file=/var/log/turnserver/turnserver.log
+simple-log
+
+# Security: deny traffic to private/reserved IP ranges (CIDR notation)
+no-multicast-peers
+denied-peer-ip=0.0.0.0/8
+denied-peer-ip=10.0.0.0/8
+denied-peer-ip=100.64.0.0/10
+denied-peer-ip=127.0.0.0/8
+denied-peer-ip=169.254.0.0/16
+denied-peer-ip=172.16.0.0/12
+denied-peer-ip=192.0.0.0/24
+denied-peer-ip=192.0.2.0/24
+denied-peer-ip=192.88.99.0/24
+denied-peer-ip=192.168.0.0/16
+denied-peer-ip=198.18.0.0/15
+denied-peer-ip=198.51.100.0/24
+denied-peer-ip=203.0.113.0/24
+denied-peer-ip=240.0.0.0/4
+
+# Capacity limits (derived from max_concurrent_users={{ max_concurrent_users }})
+# total-quota: total relay allocations across all users
+total-quota={{ coturn_total_quota }}
+
+# Per-user allocation limit (scaled to U={{ max_concurrent_users }})
+user-quota={{ coturn_user_quota }}
+
+# Bandwidth limits
+# max-bps: per-session limit ({{ (coturn_max_bps | int / 1048576) | round(1) }} MB/s = {{ (coturn_max_bps | int * 8 / 1048576) | round(1) }} Mbps)
+# Covers HD 720p (~1 MB/s) and 1080p (~2 MB/s) with headroom
+max-bps={{ coturn_max_bps }}
+# bps-capacity = max_bps * U * call_fraction = {{ coturn_max_bps }} * {{ max_concurrent_users }} * {{ coturn_call_fraction }}, min = max_bps * 2
+# Result: {{ coturn_bps_capacity }} bytes/s ({{ (coturn_bps_capacity | int * 8 / 1048576) | round(1) }} Mbps)
+bps-capacity={{ coturn_bps_capacity }}
+
+# Nonce rotation (prevents replay attacks; default 600s in coturn 4.6+)
+stale-nonce
+
+# Limit relay threads to prevent OOM on small servers
+# Each thread handles multiple allocations via epoll; 4 is sufficient for total-quota={{ coturn_total_quota }}
+relay-threads=4
+
+# Disable TCP relay (reduces attack surface; WebRTC primarily uses UDP)
+no-tcp-relay
+
+# Привилегии управляются через systemd (User=turnserver в override)
+# proc-user и proc-group убраны — они конфликтуют с systemd User= на Ubuntu 24.04

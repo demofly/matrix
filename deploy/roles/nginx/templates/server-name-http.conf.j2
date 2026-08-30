@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+# HTTP-only config for matrix_server_name — certbot webroot validation (Phase 1)
+# Deployed only when matrix_server_name != matrix_hostname
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ matrix_server_name }};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}

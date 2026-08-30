@@ -1,0 +1,214 @@
+---
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - ufw
+      - python3-psycopg2
+      - python3-certbot
+      - python3-certbot-nginx
+      - unzip
+      - wget
+    state: present
+
+- name: Set timezone to UTC
+  community.general.timezone:
+    name: UTC
+
+# =============================================================================
+# Сетевой экран UFW — правила добавляются, чужие не снимаются
+# =============================================================================
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе (shared_host): сброс экрана и политики
+# по умолчанию — состояние всего узла, а не одного проекта. `ufw reset` снимает
+# правила соседа вместе со своими, и его порты закрываются молча, до следующего
+# его развёртывания. Собственные правила Matrix (ниже) добавляются в обоих
+# случаях: они аддитивны и чужих не трогают.
+- name: Одиночное размещение — сброс UFW и политики по умолчанию
+  when: not (shared_host | default(false) | bool)
+  block:
+    - name: Configure UFW - reset to defaults
+      community.general.ufw:
+        state: reset
+
+    - name: Configure UFW - default deny incoming
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Configure UFW - default allow outgoing
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+# Both modes: add/ensure Matrix-specific firewall rules (idempotent)
+- name: Configure UFW - allow SSH
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: Configure UFW - allow HTTP
+  community.general.ufw:
+    rule: allow
+    port: "80"
+    proto: tcp
+
+- name: Configure UFW - allow HTTPS
+  community.general.ufw:
+    rule: allow
+    port: "443"
+    proto: tcp
+
+- name: Configure UFW - allow Matrix federation
+  community.general.ufw:
+    rule: allow
+    port: "8448"
+    proto: tcp
+
+- name: Configure UFW - allow TURN TCP
+  community.general.ufw:
+    rule: allow
+    port: "3478"
+    proto: tcp
+
+- name: Configure UFW - allow TURN TLS
+  community.general.ufw:
+    rule: allow
+    port: "5349"
+    proto: tcp
+
+- name: Configure UFW - allow TURN UDP
+  community.general.ufw:
+    rule: allow
+    port: "3478"
+    proto: udp
+
+- name: Configure UFW - allow TURN TLS UDP
+  community.general.ufw:
+    rule: allow
+    port: "5349"
+    proto: udp
+
+- name: Configure UFW - allow TURN relay UDP range
+  community.general.ufw:
+    rule: allow
+    port: "{{ coturn_min_port }}:{{ coturn_max_port }}"
+    proto: udp
+
+- name: Configure UFW - allow LiveKit ICE TCP
+  community.general.ufw:
+    rule: allow
+    port: "{{ livekit_rtc_tcp_port }}"
+    proto: tcp
+  when: livekit_enabled | default(false) | bool
+
+- name: Configure UFW - allow LiveKit ICE UDP range
+  community.general.ufw:
+    rule: allow
+    port: "{{ livekit_port_range_start }}:{{ livekit_port_range_end }}"
+    proto: udp
+  when: livekit_enabled | default(false) | bool
+
+# Проверка состояния экрана перед включением: на узле с соседним проектом экраном может
+# распоряжаться другой бэкенд, и включение UFW поверх него даёт двойную фильтрацию.
+- name: Check whether UFW is already active
+  ansible.builtin.command: ufw status
+  register: _ufw_status
+  changed_when: false
+  failed_when: false
+
+# Проверка средства фильтрации не останавливает развёртывание: по устройству
+# совместного размещения этот проект уступает, а не спорит. Сосед на общем узле
+# работает через nftables с применителем решений обнаружения — то есть случай,
+# когда UFW неактивен, есть обычное состояние, а не ошибка. Свои правила ставятся
+# всегда; включение экрана и сброс политик уже обусловлены признаком соседства.
+- name: Warn when UFW is not the firewall backend of a shared host
+  ansible.builtin.debug:
+    msg: >-
+      На общем узле UFW неактивен: фильтрацией распоряжается соседний проект
+      (nftables либо собственная цепочка iptables). Правила для портов этого
+      проекта записаны в UFW и вступят в силу только при его включении. Проверьте,
+      что порты {{ matrix_ports_summary | default('80, 443, 8448, 3478, 5349 и диапазоны медиа') }}
+      открыты действующим средством фильтрации.
+  when:
+    - shared_host | default(false) | bool
+    - "'Status: active' not in (_ufw_status.stdout | default(''))"
+
+- name: Enable UFW
+  community.general.ufw:
+    state: enabled
+  when: "not (shared_host | default(false) | bool) or ('Status: active' in (_ufw_status.stdout | default('')))"
+
+# =============================================================================
+# Параметры ядра
+# =============================================================================
+
+# Применяются всегда: эти три параметра относятся к поведению самого узла под
+# нагрузкой Matrix (подкачка и размеры сокетных буферов по умолчанию) и в
+# перечнях сетевой настройки соседних проектов не встречаются.
+- name: Apply Matrix-specific sysctl settings
+  ansible.builtin.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    reload: true
+  loop:
+    - { key: "vm.swappiness", value: "10" }
+    - { key: "net.core.rmem_default", value: "262144" }
+    - { key: "net.core.wmem_default", value: "262144" }
+
+# ПРОПУСКАЕТСЯ при обнаруженном соседе (shared_host): параметры сетевого стека —
+# общие для всего ядра, значение у ключа одно на узел. Записанные поверх, значения
+# Matrix (выведенные из числа его пользователей) сузили бы пределы соседа, чья
+# нагрузка на тот же стек в них не учтена; записанные соседом поверх — наши.
+# Правит их владелец узла; Matrix при пропуске работает на действующих значениях,
+# которые у проекта-владельца порта 443 не ниже наших (очередь принятия соединений
+# и размеры буферов у него считаются от числа ядер и объёма памяти).
+- name: Одиночное размещение — настройка сетевого стека ядра
+  when: not (shared_host | default(false) | bool)
+  ansible.builtin.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    reload: true
+  loop:
+    # --- TCP listen backlog (nginx default backlog=511, need ≥512) ---
+    - { key: "net.core.somaxconn", value: "{{ [max_concurrent_users | int * 4, 512] | max }}" }
+    - { key: "net.ipv4.tcp_max_syn_backlog", value: "{{ [max_concurrent_users | int * 4, 512] | max }}" }
+    # --- Ephemeral ports ---
+    - { key: "net.ipv4.ip_local_port_range", value: "1024 65535" }
+    # --- Connection recycling (nginx proxy, federation) ---
+    - { key: "net.ipv4.tcp_tw_reuse", value: "1" }
+    - { key: "net.ipv4.tcp_fin_timeout", value: "15" }
+    # --- TCP keepalive: detect dead WebSocket/federation connections ---
+    # 600s idle + 5×30s probes = 750s (vs default 7875s)
+    - { key: "net.ipv4.tcp_keepalive_time", value: "600" }
+    - { key: "net.ipv4.tcp_keepalive_intvl", value: "30" }
+    - { key: "net.ipv4.tcp_keepalive_probes", value: "5" }
+    # --- Congestion: no cwnd reset on idle HTTP/2 keepalive connections ---
+    - { key: "net.ipv4.tcp_slow_start_after_idle", value: "0" }
+    # --- UDP buffers: coturn TURN relay (HD video ≈2 MB/s per stream) ---
+    - { key: "net.core.rmem_max", value: "2621440" }
+    - { key: "net.core.wmem_max", value: "2621440" }
+    # --- Packet processing ---
+    - { key: "net.core.netdev_max_backlog", value: "{{ [max_concurrent_users | int * 10, 1000] | max }}" }
+    # --- SYN flood protection ---
+    - { key: "net.ipv4.tcp_syncookies", value: "1" }
+
+- name: Create webroot directory for certbot
+  ansible.builtin.file:
+    path: /var/www/certbot
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"

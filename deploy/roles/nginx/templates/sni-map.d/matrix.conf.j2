@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+# Matrix: SNI routing entries
+
+{{ matrix_hostname }}    matrix_https;
+{% if matrix_server_name != matrix_hostname %}
+{{ matrix_server_name }}    matrix_https;
+{% endif %}
+{% if element_hostname != matrix_hostname and element_hostname != matrix_server_name %}
+{{ element_hostname }}   matrix_https;
+{% endif %}
+{% if squid_proxy_enabled | default(false) and squid_proxy_cert_exists | default(false) %}
+{{ squid_proxy_hostname }}    squid_ssl_backend;
+{% endif %}
+

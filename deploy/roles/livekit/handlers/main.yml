@@ -1,0 +1,14 @@
+---
+- name: Reload systemd for livekit
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart livekit
+  ansible.builtin.systemd:
+    name: livekit
+    state: restarted
+
+- name: Restart lk-jwt-service
+  ansible.builtin.systemd:
+    name: lk-jwt-service
+    state: restarted

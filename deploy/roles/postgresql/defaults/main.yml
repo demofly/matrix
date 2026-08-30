@@ -1,0 +1,12 @@
+---
+# Порт кластера PostgreSQL, к которому подключается Synapse.
+# homeserver.yaml (roles/synapse/templates/homeserver.yaml.j2) задаёт
+# host: localhost и порт не указывает, поэтому psycopg2 берёт умолчание 5432.
+# По этому же порту выбирается кластер, которому достаются настройка памяти
+# и предел systemd: на узле их может быть несколько.
+postgres_port: 5432
+
+# Окно обновления service_upgrades_enabled здесь умолчания не имеет намеренно:
+# флаг общий для всех ролей, объявлен в group_vars/all.yml, а в задачах ролей
+# читается как service_upgrades_enabled | default(false) — второе умолчание
+# в роли дало бы два места объявления одной величины.

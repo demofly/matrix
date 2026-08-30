@@ -1,0 +1,124 @@
+---
+# Пакеты certbot и python3-certbot-nginx устанавливаются в roles/common
+
+- name: Check if certificate exists for matrix hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ matrix_hostname }}/fullchain.pem"
+  register: certbot_matrix_cert
+
+- name: Check if certificate exists for element hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ element_hostname }}/fullchain.pem"
+  register: certbot_element_cert
+
+- name: Check if certificate exists for turn hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ turn_hostname }}/fullchain.pem"
+  register: certbot_turn_cert
+
+- name: Obtain certificate for matrix hostname
+  ansible.builtin.command:
+    cmd: >
+      certbot certonly --webroot
+      -w /var/www/certbot
+      -d {{ matrix_hostname }}
+      --email {{ certbot_email }}
+      --agree-tos
+      --non-interactive
+  when: not certbot_matrix_cert.stat.exists
+
+- name: Obtain certificate for element hostname
+  ansible.builtin.command:
+    cmd: >
+      certbot certonly --webroot
+      -w /var/www/certbot
+      -d {{ element_hostname }}
+      --email {{ certbot_email }}
+      --agree-tos
+      --non-interactive
+  when: not certbot_element_cert.stat.exists
+
+- name: Obtain certificate for turn hostname
+  ansible.builtin.command:
+    cmd: >
+      certbot certonly --webroot
+      -w /var/www/certbot
+      -d {{ turn_hostname }}
+      --email {{ certbot_email }}
+      --agree-tos
+      --non-interactive
+  when: not certbot_turn_cert.stat.exists
+
+# matrix_server_name — только если отличается от matrix_hostname
+# (необходим для отдачи .well-known делегации на отдельном домене)
+- name: Check if certificate exists for matrix server_name
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ matrix_server_name }}/fullchain.pem"
+  register: certbot_server_name_cert
+  when: matrix_server_name != matrix_hostname
+
+- name: Obtain certificate for matrix server_name
+  ansible.builtin.command:
+    cmd: >
+      certbot certonly --webroot
+      -w /var/www/certbot
+      -d {{ matrix_server_name }}
+      --email {{ certbot_email }}
+      --agree-tos
+      --non-interactive
+  when:
+    - matrix_server_name != matrix_hostname
+    - not (certbot_server_name_cert.stat.exists | default(false))
+
+# Squid HTTPS proxy domain — только если включён
+- name: Check if certificate exists for squid proxy hostname
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ squid_proxy_hostname }}/fullchain.pem"
+  register: certbot_squid_proxy_cert
+  when: squid_proxy_enabled | default(false) | bool
+
+- name: Obtain certificate for squid proxy hostname
+  ansible.builtin.command:
+    cmd: >
+      certbot certonly --webroot
+      -w /var/www/certbot
+      -d {{ squid_proxy_hostname }}
+      --email {{ certbot_email }}
+      --agree-tos
+      --non-interactive
+  when:
+    - squid_proxy_enabled | default(false) | bool
+    - not (certbot_squid_proxy_cert.stat.exists | default(false))
+
+- name: Create certbot post-renewal hook directory
+  ansible.builtin.file:
+    path: /etc/letsencrypt/renewal-hooks/post
+    state: directory
+    mode: "0755"
+
+- name: Deploy certbot post-renewal hook for nginx
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/post/reload-nginx.sh
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      systemctl reload nginx
+
+- name: Deploy certbot post-renewal hook for coturn
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/post/restart-coturn.sh
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Copy certs for coturn (runs as turnserver user)
+      cp /etc/letsencrypt/live/{{ turn_hostname }}/fullchain.pem /etc/turnserver/fullchain.pem
+      cp /etc/letsencrypt/live/{{ turn_hostname }}/privkey.pem /etc/turnserver/privkey.pem
+      chown turnserver:turnserver /etc/turnserver/fullchain.pem /etc/turnserver/privkey.pem
+      chmod 640 /etc/turnserver/fullchain.pem /etc/turnserver/privkey.pem
+      systemctl restart coturn
+
+- name: Ensure certbot auto-renewal timer is enabled
+  ansible.builtin.systemd:
+    name: certbot.timer
+    state: started
+    enabled: true

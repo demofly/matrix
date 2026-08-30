@@ -1,0 +1,55 @@
+---
+# Валидация конфига перед reload/restart предотвращает падение nginx
+# Механизм: tasks notify "Reload nginx" → оба listen-handler срабатывают по порядку
+# Если nginx -t падает — play останавливается, reload/restart не выполняется
+#
+# Co-deployment: reset-failed очищает stale job markers от предыдущих
+# неудачных попыток (race condition при co-deploy с другими проектами)
+
+- name: Validate nginx config before reload
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false
+  listen: "Reload nginx"
+
+- name: Apply nginx reload
+  ansible.builtin.shell: |
+    systemctl reset-failed nginx 2>/dev/null || true
+    if systemctl is-active --quiet nginx; then
+      systemctl reload nginx
+    else
+      systemctl start nginx
+    fi
+  changed_when: true
+  listen: "Reload nginx"
+
+- name: Validate nginx config before restart
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false
+  listen: "Restart nginx"
+
+- name: Apply nginx restart
+  ansible.builtin.shell: |
+    systemctl reset-failed nginx 2>/dev/null || true
+    systemctl restart nginx
+  changed_when: true
+  listen: "Restart nginx"
+  when: not (shared_host | default(false) | bool)
+
+# ПРОПУСКАЕТСЯ перезапуск при обнаруженном соседе: демон nginx на узле один, и его
+# перезапуск рвёт установленные соединения всех виртуальных хостов узла, включая
+# чужие. Перезагрузка (reload) применяет новую конфигурацию, не разрывая их.
+# Предохранитель на случай, если какая-то задача при совместном размещении
+# всё же уведомит «Restart nginx»: сами такие задачи при shared_host пропускаются.
+- name: Reload nginx instead of restart on a shared host
+  ansible.builtin.shell: |
+    systemctl reset-failed nginx 2>/dev/null || true
+    if systemctl is-active --quiet nginx; then
+      systemctl reload nginx
+    else
+      systemctl start nginx
+    fi
+  changed_when: true
+  listen: "Restart nginx"
+  when: shared_host | default(false) | bool

@@ -1,0 +1,162 @@
+---
+# Установка Element Web.
+#
+# Признак установленного — файл-метка с номером версии рядом с каталогом
+# (element_web_version_marker), а не наличие файлов в каталоге. Прежний гейт
+# по существованию /var/www/element/index.html смену element_web_version не
+# замечал вовсе: узел навсегда оставался на версии первого развёртывания.
+# Теперь смена номера в переменных ведёт к загрузке и установке новой версии,
+# а повторный прогон с тем же номером не делает ничего.
+#
+# Новая версия распаковывается в промежуточный каталог и вводится в работу
+# переименованием: nginx с корнем /var/www/element не видит наполовину
+# распакованный каталог, а сорванная загрузка или распаковка рабочую версию
+# не трогает вообще.
+
+- name: Прочитать метку установленной версии Element Web
+  ansible.builtin.slurp:
+    src: "{{ element_web_version_marker }}"
+  register: element_web_marker
+  # Отсутствие метки — штатное состояние первой установки, а не отказ
+  failed_when: false
+
+- name: Проверить состояние каталога Element Web
+  ansible.builtin.stat:
+    path: "{{ element_web_root }}"
+  register: element_web_dir
+
+- name: Проверить наличие точки входа Element Web
+  ansible.builtin.stat:
+    path: "{{ element_web_root }}/index.html"
+  register: element_web_index
+
+- name: Определить установленную версию Element Web
+  ansible.builtin.set_fact:
+    element_web_installed_version: "{{ element_web_marker.content | default('') | b64decode | trim }}"
+
+# Переустановка нужна в двух случаях: заданная версия разошлась с меткой
+# (штатная смена номера) и каталог не содержит точки входа (метка осталась от
+# прогона, чьё содержимое было утрачено или удалено вручную).
+- name: Определить необходимость установки Element Web
+  ansible.builtin.set_fact:
+    element_web_needs_install: >-
+      {{ element_web_installed_version != element_web_version
+         or not element_web_index.stat.exists }}
+
+- name: Сообщить план по версии Element Web
+  ansible.builtin.debug:
+    msg: >-
+      Element Web: установлено
+      {{ element_web_installed_version if element_web_installed_version | length > 0 else 'ничего' }},
+      задано {{ element_web_version }}.
+      {{ 'Требуется установка.' if element_web_needs_install | bool else 'Установка не требуется.' }}
+
+- name: Установить Element Web заданной версии
+  when: element_web_needs_install | bool
+  block:
+    - name: Загрузить архив выпуска Element Web
+      ansible.builtin.get_url:
+        url: "https://github.com/element-hq/element-web/releases/download/v{{ element_web_version }}/element-v{{ element_web_version }}.tar.gz"
+        dest: "/tmp/element-v{{ element_web_version }}.tar.gz"
+        mode: "0644"
+        # Проверка целостности — только при заданной сумме (см. element_web_sha256)
+        checksum: "{{ ('sha256:' + element_web_sha256) if element_web_sha256 | length > 0 else omit }}"
+
+      # Загрузка идёт через прокси-службу узла, если она задана: прямое обращение
+      # к хранилищу объектов выпусков с узлов внутри страны не устанавливается,
+      # тогда как через зарубежный уровень тот же адрес отдаёт архив.
+      # Пустое значение переменной оставляет прямую загрузку.
+      environment:
+        http_proxy: "{{ download_proxy | default('') }}"
+        https_proxy: "{{ download_proxy | default('') }}"
+    # Остатки прерванного прогона удаляются до распаковки: иначе в новую
+    # версию попали бы файлы предыдущей неудачной попытки
+    - name: Убрать остатки прерванного прогона Element Web
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ element_web_stage_dir }}"
+        - "{{ element_web_previous_dir }}"
+
+    - name: Создать промежуточный каталог распаковки Element Web
+      ansible.builtin.file:
+        path: "{{ element_web_stage_dir }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0755"
+
+    - name: Распаковать Element Web в промежуточный каталог
+      ansible.builtin.unarchive:
+        src: "/tmp/element-v{{ element_web_version }}.tar.gz"
+        dest: "{{ element_web_stage_dir }}"
+        remote_src: true
+        extra_opts:
+          - "--strip-components=1"
+        owner: www-data
+        group: www-data
+
+    # Конфигурация кладётся в промежуточный каталог ДО ввода в работу: иначе
+    # между переименованием и следующей задачей клиент получил бы версию
+    # без config.json и не смог бы подключиться к серверу
+    - name: Развернуть конфигурацию Element Web в промежуточный каталог
+      ansible.builtin.template:
+        src: config.json.j2
+        dest: "{{ element_web_stage_dir }}/config.json"
+        owner: www-data
+        group: www-data
+        mode: "0644"
+
+    # Прежняя версия отводится в сторону, а не удаляется: до успешного ввода
+    # новой она остаётся на диске и годится для возврата вручную
+    - name: Отвести прежнюю версию Element Web в сторону
+      ansible.builtin.command:
+        cmd: "mv {{ element_web_root }} {{ element_web_previous_dir }}"
+      when: element_web_dir.stat.exists
+      changed_when: true
+
+    - name: Ввести новую версию Element Web в работу
+      ansible.builtin.command:
+        cmd: "mv {{ element_web_stage_dir }} {{ element_web_root }}"
+      changed_when: true
+
+    # Метка пишется только после успешного ввода в работу: сорванная установка
+    # оставляет прежнее значение, и следующий прогон повторит попытку
+    - name: Записать метку установленной версии Element Web
+      ansible.builtin.copy:
+        content: "{{ element_web_version }}\n"
+        dest: "{{ element_web_version_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Удалить прежнюю версию Element Web
+      ansible.builtin.file:
+        path: "{{ element_web_previous_dir }}"
+        state: absent
+
+    - name: Удалить загруженный архив Element Web
+      ansible.builtin.file:
+        path: "/tmp/element-v{{ element_web_version }}.tar.gz"
+        state: absent
+
+# Владелец и права выравниваются в каждом прогоне независимо от установки:
+# каталог мог быть создан вручную или изменён сторонним вмешательством
+- name: Обеспечить владельца и права каталога Element Web
+  ansible.builtin.file:
+    path: "{{ element_web_root }}"
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"
+
+# Конфигурация разворачивается в каждом прогоне: она зависит от переменных
+# (имена узлов, LiveKit), которые меняются без смены версии Element Web
+- name: Развернуть конфигурацию Element Web
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ element_web_root }}/config.json"
+    owner: www-data
+    group: www-data
+    mode: "0644"

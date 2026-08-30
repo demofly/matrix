@@ -1,0 +1,171 @@
+# {{ ansible_managed }}
+# Matrix Synapse homeserver configuration
+
+server_name: "{{ matrix_server_name }}"
+pid_file: "/var/run/matrix-synapse.pid"
+public_baseurl: "https://{{ matrix_hostname }}/"
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ['127.0.0.1']
+    resources:
+      - names: [client, federation]
+        compress: false
+
+database:
+  name: psycopg2
+  args:
+    user: "{{ postgres_synapse_user }}"
+    password: "{{ postgres_synapse_password }}"
+    database: "{{ postgres_synapse_db }}"
+    host: localhost
+    cp_min: {{ synapse_db_cp_min }}
+    cp_max: {{ synapse_db_cp_max }}
+
+log_config: "/etc/matrix-synapse/log.yaml"
+
+media_store_path: "/var/lib/matrix-synapse/media"
+max_upload_size: "{{ synapse_max_upload_size }}"
+
+# Приём медиа с других серверов: «ведро» в байтах, из которого вычитается размер
+# скачиваемого файла, и скорость его пополнения. Умолчания (500 МиБ и 87 КиБ/с)
+# рассчитаны на файлы в десятки мегабайт: при пределе {{ synapse_max_upload_size }}
+# один файл исчерпывает ведро целиком, и последующие загрузки упираются
+# в ограничитель на часы. Ведро выровнено с пределом загрузки.
+remote_media_download_burst_count: "{{ synapse_max_upload_size }}"
+remote_media_download_per_second: "10M"
+
+registration_shared_secret: "{{ synapse_registration_shared_secret }}"
+enable_registration: {{ synapse_enable_registration | lower }}
+
+{% if synapse_enable_registration %}
+enable_registration_without_verification: false
+{% endif %}
+
+macaroon_secret_key: "{{ synapse_macaroon_secret_key }}"
+form_secret: "{{ synapse_form_secret }}"
+
+signing_key_path: "/etc/matrix-synapse/{{ matrix_server_name }}.signing.key"
+
+trusted_key_servers:
+  - server_name: "matrix.org"
+
+suppress_key_server_warning: true
+
+# TURN/STUN configuration for VoIP
+turn_uris:
+  - "turn:{{ turn_hostname }}:3478?transport=udp"
+  - "turn:{{ turn_hostname }}:3478?transport=tcp"
+  - "turns:{{ turn_hostname }}:5349?transport=udp"
+  - "turns:{{ turn_hostname }}:5349?transport=tcp"
+
+turn_shared_secret: "{{ coturn_auth_secret }}"
+turn_user_lifetime: 86400000
+turn_allow_guests: true
+
+# Event cache (scaled to U={{ max_concurrent_users }})
+event_cache_size: {{ synapse_event_cache_size }}
+
+# Rate limiting (scaled to U={{ max_concurrent_users }})
+{% if livekit_enabled | default(false) %}
+# При включённом MatrixRTC пороги подняты до значений из
+# element-call/docs/self_hosting.md: сигнализация звонка идёт теми же
+# room-событиями, и при 0.2/с участники упираются в лимит на входе в звонок.
+rc_message:
+  per_second: 0.5
+  burst_count: {{ [synapse_rc_message_burst | int, 30] | max }}
+{% else %}
+rc_message:
+  per_second: 0.2
+  burst_count: {{ synapse_rc_message_burst }}
+{% endif %}
+
+rc_registration:
+  per_second: 0.17
+  burst_count: 3
+
+rc_login:
+  address:
+    per_second: 0.17
+    burst_count: {{ synapse_rc_login_burst }}
+  account:
+    per_second: 0.17
+    burst_count: {{ synapse_rc_login_burst }}
+  failed_attempts:
+    per_second: 0.17
+    burst_count: {{ synapse_rc_login_burst }}
+
+# Memory: cache tuning (budget: {{ synapse_memory_mb }} MB)
+# global_factor scales all caches proportionally (default 0.5 ≈ 500MB+ on active servers)
+caches:
+  global_factor: {{ [[(synapse_memory_mb | int / 1600.0) | round(2), 0.1] | max, 1.0] | min }}
+
+  # Автоподстройка кешей: непрерывное вытеснение при выходе за потолок.
+  # global_factor задаёт размеры в записях и не видит фактического объёма RAM,
+  # поэтому при крупных событиях кеш переполняет бюджет cgroup и процесс гибнет
+  # по MemoryMax. Здесь порог задан в байтах — от того же бюджета.
+  # Требования документации Synapse: работает только с jemalloc (подключается
+  # через LD_PRELOAD в systemd-оверрайде роли) и только если заданы все три опции.
+  cache_autotuning:
+    # Потолок: сверх него кеши вытесняются непрерывно
+    max_cache_memory_usage: {{ (synapse_memory_mb | int * 0.5) | int }}M
+    # Цель, к которой вытеснение стремится вернуть потребление
+    target_cache_memory_usage: {{ (synapse_memory_mb | int * 0.35) | int }}M
+    # Свежие записи моложе этого срока не вытесняются даже под давлением
+    min_cache_ttl: 5m
+
+# Message retention: auto-purge events older than max_lifetime
+retention:
+  enabled: true
+  default_policy:
+    max_lifetime: {{ synapse_retention_max_lifetime }}
+  allowed_lifetime_min: {{ synapse_retention_min_lifetime }}
+  allowed_lifetime_max: {{ synapse_retention_max_lifetime }}
+  purge_jobs:
+    - interval: 1h
+      max_lifetime: {{ synapse_retention_max_lifetime }}
+
+# Security
+report_stats: false
+serve_server_wellknown: true
+
+experimental_features:
+  # MSC3814: Dehydrated Devices v2 — allows offline clients to receive
+  # E2EE room keys via a virtual device stored encrypted on the server.
+  # Without this, messages sent while recipient is offline are permanently
+  # undecryptable (OTK exhaustion → m.no_olm → UTD).
+  msc3814_enabled: true
+{% if livekit_enabled | default(false) %}
+  # MatrixRTC (Element Call via LiveKit). Перечень флагов — требование
+  # element-call/docs/self_hosting.md; без любого из них звонок не собирается.
+  # msc3266: room summary API (в т.ч. для федеративного knock)
+  msc3266_enabled: true
+  # msc4143: включает endpoint транспортов MatrixRTC (определён в MSC4519).
+  # Без него клиент не получает список фокусов и звонок не стартует.
+  msc4143_enabled: true
+  # msc4222: sync v2 state_after — Element Call иначе теряет состояние комнаты
+  msc4222_enabled: true
+
+# Отложенные события (MSC4140): «выключатель мертвеца» для участника звонка.
+# Клиент ставит отложенное событие выхода и периодически его переоткладывает;
+# при обрыве связи сервер публикует выход сам — иначе участник остаётся
+# в звонке «призраком».
+max_event_delay_duration: 24h
+
+# Управление отложенными событиями идёт непрерывно на протяжении всего звонка,
+# поэтому у него собственный лимит: под общий rc_message он не помещается.
+rc_delayed_event_mgmt:
+  per_second: 1
+  burst_count: 20
+
+# Серверное объявление фокусов MatrixRTC. Дублирует org.matrix.msc4143.rtc_foci
+# из .well-known: клиент берёт первое доступное, а .well-known остаётся
+# для клиентов, читающих делегацию до входа.
+matrix_rtc:
+  transports:
+    - type: livekit
+      livekit_service_url: "https://{{ matrix_hostname }}/_livekit/jwt"
+{% endif %}

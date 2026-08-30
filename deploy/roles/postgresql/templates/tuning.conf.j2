@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Memory-optimized PostgreSQL settings
+# Предел памяти службы: {{ pg_memory_mb }} MB ({{ (memory_share_postgresql * 100) | int }}% от RAM узла {{ ansible_memtotal_mb }} MB)
+
+shared_buffers = {{ (pg_memory_mb | int * 0.50) | int }}MB
+effective_cache_size = {{ (pg_memory_mb | int * 0.75) | int }}MB
+work_mem = {{ [(pg_memory_mb | int * 0.02) | int, 4] | max }}MB
+maintenance_work_mem = {{ (pg_memory_mb | int * 0.10) | int }}MB
+
+# Connection tuning (derived from max_concurrent_users={{ max_concurrent_users }})
+max_connections = {{ pg_max_connections }}
+
+# WAL (Write-Ahead Log)
+wal_buffers = {{ pg_wal_buffers_mb }}MB
+max_wal_size = {{ pg_max_wal_size_mb }}MB
+min_wal_size = 80MB
+checkpoint_completion_target = 0.9
+
+# I/O (SSD-optimized for VPS)
+random_page_cost = 1.1
+effective_io_concurrency = 200
+huge_pages = off
+
+# Logging: minimal for memory economy
+log_min_duration_statement = 1000
+log_checkpoints = on
+log_connections = off
+log_disconnections = off

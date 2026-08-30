@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+# Rate limiting zones (http context, included via conf.d)
+# Zone sizes scaled to max_concurrent_users ({{ nginx_zone_size }})
+
+# General API: 10 req/s per IP
+limit_req_zone $binary_remote_addr zone=matrix_api:{{ nginx_zone_size }} rate=10r/s;
+
+# Login/registration: 2 req/s per IP
+limit_req_zone $binary_remote_addr zone=matrix_login:{{ nginx_zone_size }} rate=2r/s;
+
+# Federation: 30 req/s per IP (federated servers send bursts)
+limit_req_zone $binary_remote_addr zone=matrix_federation:{{ nginx_zone_size }} rate=30r/s;
+
+# Squid proxy: 100 req/s per IP (external HTTP proxy, high traffic)
+limit_req_zone $binary_remote_addr zone=squid_proxy:{{ nginx_zone_size }} rate=100r/s;
+
+# General connections per IP
+limit_conn_zone $binary_remote_addr zone=per_ip_conn:{{ nginx_zone_size }};
+
+# Default response for rate-limited requests
+limit_req_status 429;
+limit_conn_status 429;

@@ -1,0 +1,110 @@
+---
+# Пакет операционной системы. Обновление coturn перезапускает службу и рвёт
+# активные TURN-сессии, то есть идущие звонки, поэтому в обычном прогоне версия
+# не двигается (present), а переход на новый выпуск выполняется только в окне
+# обновления (service_upgrades_enabled: true), назначенном оператором.
+- name: Install coturn
+  ansible.builtin.apt:
+    name: coturn
+    state: "{{ 'latest' if service_upgrades_enabled | default(false) | bool else 'present' }}"
+
+- name: Create coturn certificate directory
+  ansible.builtin.file:
+    path: /etc/turnserver
+    state: directory
+    owner: turnserver
+    group: turnserver
+    mode: "0750"
+
+- name: Copy Let's Encrypt certs for coturn
+  ansible.builtin.copy:
+    src: "/etc/letsencrypt/live/{{ turn_hostname }}/fullchain.pem"
+    dest: /etc/turnserver/fullchain.pem
+    owner: turnserver
+    group: turnserver
+    mode: "0640"
+    remote_src: true
+  notify: Restart coturn
+
+- name: Copy Let's Encrypt private key for coturn
+  ansible.builtin.copy:
+    src: "/etc/letsencrypt/live/{{ turn_hostname }}/privkey.pem"
+    dest: /etc/turnserver/privkey.pem
+    owner: turnserver
+    group: turnserver
+    mode: "0640"
+    remote_src: true
+  notify: Restart coturn
+
+- name: Enable coturn in defaults
+  ansible.builtin.lineinfile:
+    path: /etc/default/coturn
+    regexp: '^#?TURNSERVER_ENABLED='
+    line: 'TURNSERVER_ENABLED=1'
+    create: true
+    mode: "0644"
+  notify: Restart coturn
+
+- name: Create coturn log directory
+  ansible.builtin.file:
+    path: /var/log/turnserver
+    state: directory
+    owner: turnserver
+    group: turnserver
+    mode: "0750"
+
+- name: Deploy coturn configuration
+  ansible.builtin.template:
+    src: turnserver.conf.j2
+    dest: /etc/turnserver.conf
+    owner: turnserver
+    group: turnserver
+    mode: "0640"
+  notify: Restart coturn
+
+# Memory limit via systemd
+- name: Create systemd override directory for coturn
+  ansible.builtin.file:
+    path: /etc/systemd/system/coturn.service.d
+    state: directory
+    mode: "0755"
+
+- name: Deploy systemd memory limit for coturn
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/coturn.service.d/memory-limit.conf
+    mode: "0644"
+    content: |
+      [Service]
+      User=turnserver
+      Group=turnserver
+      MemoryMax={{ coturn_memory_mb }}M
+      TasksMax={{ coturn_tasks_max }}
+      LimitNOFILE={{ coturn_nofile }}
+  notify: Restart coturn
+
+- name: Deploy logrotate config for coturn
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/turnserver
+    mode: "0644"
+    content: |
+      /var/log/turnserver/turnserver.log {
+          daily
+          rotate 7
+          compress
+          delaycompress
+          missingok
+          notifempty
+          postrotate
+              systemctl reload coturn > /dev/null 2>&1 || true
+          endscript
+      }
+
+- name: Reload systemd after coturn override
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Enable and start coturn
+  ansible.builtin.systemd:
+    name: coturn
+    state: started
+    enabled: true

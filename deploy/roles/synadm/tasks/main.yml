@@ -1,0 +1,21 @@
+# AI-GENERATED — NOT REVIEWED
+---
+# synadm — CLI admin tool for Synapse homeserver
+# After deployment, complete setup: synadm matrix login
+
+- name: Install synadm
+  ansible.builtin.apt:
+    name: synadm
+    state: present
+
+- name: Create synadm config directory
+  ansible.builtin.file:
+    path: /root/.config
+    state: directory
+    mode: "0700"
+
+- name: Deploy synadm configuration
+  ansible.builtin.template:
+    src: synadm.yaml.j2
+    dest: /root/.config/synadm.yaml
+    mode: "0600"

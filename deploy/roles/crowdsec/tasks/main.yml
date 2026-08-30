@@ -1,0 +1,179 @@
+# AI-GENERATED — NOT REVIEWED
+# Роль обнаружения вторжений. Различие режимов — только в том, ставится ли сам пакет:
+#   crowdsec_external=false — устанавливаем CrowdSec, задаём пределы памяти его службам;
+#   crowdsec_external=true  — пакет уже поставлен соседним проектом узла, трогаем только своё.
+# Коллекции обнаружения и файл источников /etc/crowdsec/acquis.d/matrix.yaml
+# разворачиваются в обоих режимах: они принадлежат этому проекту независимо от того,
+# кто поставил службу.-assistants-proxy
+
+# =============================================================================
+# Standalone mode only: Install CrowdSec
+# =============================================================================
+
+- name: Standalone mode — Install CrowdSec
+  when: not (crowdsec_external | default(false))
+  block:
+
+    # --- CrowdSec repository ---
+
+    - name: Create apt keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download CrowdSec GPG key
+      ansible.builtin.shell:
+        cmd: curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey | gpg --dearmor -o /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+        creates: /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+
+    - name: Add CrowdSec apt repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/crowdsec_crowdsec.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] https://packagecloud.io/crowdsec/crowdsec/any/ any main
+          deb-src [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] https://packagecloud.io/crowdsec/crowdsec/any/ any main
+
+    - name: Update apt cache after adding CrowdSec repo
+      ansible.builtin.apt:
+        update_cache: true
+
+    # --- Install CrowdSec packages ---
+
+    - name: Fix broken dpkg state if previous install failed
+      ansible.builtin.command:
+        cmd: dpkg --configure -a
+      changed_when: false
+      failed_when: false
+
+    - name: Install CrowdSec security engine
+      ansible.builtin.apt:
+        name: crowdsec
+        state: present
+      environment:
+        CROWDSEC_PACKAGE_DISABLE_WIZARD: "1"
+
+    - name: Install CrowdSec firewall bouncer (nftables)
+      ansible.builtin.apt:
+        name: crowdsec-firewall-bouncer-nftables
+        state: present
+
+# =============================================================================
+# Both modes: Install Matrix-specific collections
+# =============================================================================
+
+- name: Update CrowdSec hub index
+  ansible.builtin.command:
+    cmd: cscli hub update
+  changed_when: false
+  retries: 3
+  delay: 10
+  register: hub_update
+  until: hub_update.rc == 0
+
+- name: Install CrowdSec collections for Matrix
+  ansible.builtin.command:
+    cmd: "cscli collections install {{ item }}"
+  loop:
+    - crowdsecurity/linux
+    - crowdsecurity/nginx
+    - crowdsecurity/http-cve
+    - crowdsecurity/whitelist-good-actors
+  register: cscli_install
+  changed_when: "'overwrite' not in cscli_install.stderr and 'already' not in cscli_install.stderr"
+  retries: 3
+  delay: 10
+  until: cscli_install.rc == 0
+
+# =============================================================================
+# Acquisition config (which logs to monitor)
+# =============================================================================
+
+# Каталог источников: каждый проект узла владеет своим файлом.
+# Прежде роль писала общий acquis.yaml в самостоятельном режиме и дописывала в него блок
+# во внешнем; и то и другое зависело от порядка развёртывания проектов.
+- name: Ensure CrowdSec acquisition directory exists
+  ansible.builtin.file:
+    path: /etc/crowdsec/acquis.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Deploy CrowdSec acquisition config
+  ansible.builtin.template:
+    src: acquis.yaml.j2
+    dest: /etc/crowdsec/acquis.d/matrix.yaml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart crowdsec
+
+# =============================================================================
+# Standalone mode only: Systemd memory limits and service management
+# =============================================================================
+
+- name: Standalone mode — Configure systemd and services
+  when: not (crowdsec_external | default(false))
+  block:
+    # --- Systemd memory limits ---
+
+    - name: Create systemd override directory for crowdsec
+      ansible.builtin.file:
+        path: /etc/systemd/system/crowdsec.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Deploy systemd memory limit for CrowdSec
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/crowdsec.service.d/memory-limit.conf
+        mode: "0644"
+        content: |
+          [Service]
+          MemoryMax={{ crowdsec_memory_mb }}M
+      notify: Restart crowdsec
+
+    - name: Create systemd override directory for crowdsec-firewall-bouncer
+      ansible.builtin.file:
+        path: /etc/systemd/system/crowdsec-firewall-bouncer.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Deploy systemd memory limit for firewall bouncer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/crowdsec-firewall-bouncer.service.d/memory-limit.conf
+        mode: "0644"
+        content: |
+          [Service]
+          MemoryMax={{ crowdsec_fw_bouncer_memory_mb }}M
+      notify: Restart crowdsec-firewall-bouncer
+
+    - name: Reload systemd after CrowdSec overrides
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    # --- Enable and start services ---
+
+    - name: Enable and start CrowdSec
+      ansible.builtin.systemd:
+        name: crowdsec
+        state: started
+        enabled: true
+
+    - name: Enable and start CrowdSec firewall bouncer
+      ansible.builtin.systemd:
+        name: crowdsec-firewall-bouncer
+        state: started
+        enabled: true
+
+# Прежде записанный файл предела памяти убирается при внешней установке обнаружения:
+# уступка без уборки следа неполна — файл продолжает действовать, хотя предел задаёт
+# владелец узла. Задача стоит ВНЕ блока установки: тот выполняется при отсутствии
+# внешней установки, и вложенная в него уборка не выполнилась бы никогда.
+- name: Убрать собственный предел памяти CrowdSec при внешней установке
+  ansible.builtin.file:
+    path: /etc/systemd/system/crowdsec.service.d/memory-limit.conf
+    state: absent
+  when: crowdsec_external | default(false) | bool
+  notify: Restart crowdsec
